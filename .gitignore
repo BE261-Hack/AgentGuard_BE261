@@ -1,0 +1,18 @@
+# 환경변수 (API 키 절대 올리면 안됨)
+.env
+
+# DB 파일 (매핑 테이블 로컬에만 보관)
+*.db
+mappings.db
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# uv / 가상환경
+.venv/
+.python-version
+
+# macOS
+.DS_Store
