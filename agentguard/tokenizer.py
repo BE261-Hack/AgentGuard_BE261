@@ -17,21 +17,50 @@ Module C — Format-preserving Tokenizer + SQLite 매핑 저장소.
 from __future__ import annotations
 
 import hashlib
+import hmac as _hmac
 import random
 import sqlite3
 import time
 from collections.abc import Callable
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from faker import Faker
 
 from agentguard import types as T
 
-# ── DB 설정 ─────────────────────────────────────────────────────────
-# 기본값: ":memory:" → RAM에서만 동작, 프로그램 종료 시 자동 휘발.
-# 디버그: AGENTGUARD_DEBUG_DB=1 설정 시 ~/agentguard_debug.db 파일로 저장.
-#   → DB Browser for SQLite / sqlite3 CLI 등으로 실시간 조회 가능.
 import os as _os
 
+# ── 암호화 키 ────────────────────────────────────────────────────────
+# 프로그램 실행마다 새 키 생성 (ephemeral).
+# AGENTGUARD_SECRET_KEY 환경변수로 고정 키 사용 가능 (32바이트 hex).
+_SECRET_KEY: bytes = (
+    bytes.fromhex(_os.environ["AGENTGUARD_SECRET_KEY"])
+    if "AGENTGUARD_SECRET_KEY" in _os.environ
+    else AESGCM.generate_key(bit_length=256)
+)
+_aesgcm = AESGCM(_SECRET_KEY)
+
+
+def _encrypt(plaintext: str) -> tuple[bytes, bytes]:
+    """AES-256-GCM 암호화. (ciphertext, nonce) 반환."""
+    nonce = _os.urandom(12)
+    ct = _aesgcm.encrypt(nonce, plaintext.encode(), None)
+    return ct, nonce
+
+
+def _decrypt(ciphertext: bytes, nonce: bytes) -> str:
+    """AES-256-GCM 복호화. plaintext 반환."""
+    return _aesgcm.decrypt(nonce, ciphertext, None).decode()
+
+
+def _real_hash(value: str) -> str:
+    """HMAC-SHA256(real, key) — 암호화 상태에서도 real 기반 조회 가능."""
+    return _hmac.new(_SECRET_KEY[:32], value.encode(), digestmod="sha256").hexdigest()
+
+
+# ── DB 설정 ─────────────────────────────────────────────────────────
+# 기본값: ":memory:" → RAM에서만 동작, 프로그램 종료 시 자동 휘발.
+# 디버그: AGENTGUARD_DEBUG_DB=1 → 파일 저장 (real은 암호화되어 있음).
 _DEBUG = _os.environ.get("AGENTGUARD_DEBUG_DB", "0") == "1"
 _DB_PATH = (
     str(_os.path.expanduser("~/agentguard_debug.db")) if _DEBUG else ":memory:"
@@ -49,13 +78,17 @@ def _init_db(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS mappings (
             session_id TEXT    NOT NULL,
             fake       TEXT    NOT NULL,
-            real       TEXT    NOT NULL,
+            real_enc   BLOB    NOT NULL,
+            nonce      BLOB    NOT NULL,
+            real_hash  TEXT    NOT NULL,
             type       TEXT    NOT NULL,
             created_at INTEGER NOT NULL,
             PRIMARY KEY (session_id, fake)
         );
-        CREATE INDEX IF NOT EXISTS idx_real
-            ON mappings (session_id, real, type);
+        CREATE INDEX IF NOT EXISTS idx_real_hash
+            ON mappings (session_id, real_hash, type);
+        CREATE INDEX IF NOT EXISTS idx_fake
+            ON mappings (session_id, fake);
     """)
     conn.commit()
 
@@ -83,10 +116,11 @@ def tokenize(value: str, type_: str, session_id: str) -> str:
     if real_key in _real_index:
         return _real_index[real_key]
 
-    # 2. DB 조회
+    # 2. DB 조회 (real_hash로 조회 — real은 암호화되어 있음)
+    rh = _real_hash(value)
     row = _conn.execute(
-        "SELECT fake FROM mappings WHERE session_id=? AND real=? AND type=?",
-        (session_id, value, type_),
+        "SELECT fake FROM mappings WHERE session_id=? AND real_hash=? AND type=?",
+        (session_id, rh, type_),
     ).fetchone()
     if row:
         fake = row["fake"]
@@ -97,11 +131,12 @@ def tokenize(value: str, type_: str, session_id: str) -> str:
     # 3. 신규 생성
     fake = _generate_fake(value, type_, session_id)
 
-    # 4. DB + 캐시 저장
+    # 4. DB + 캐시 저장 (real 암호화)
+    real_enc, nonce = _encrypt(value)
     _conn.execute(
-        "INSERT OR IGNORE INTO mappings (session_id, fake, real, type, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (session_id, fake, value, type_, int(time.time())),
+        "INSERT OR IGNORE INTO mappings (session_id, fake, real_enc, nonce, real_hash, type, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (session_id, fake, real_enc, nonce, rh, type_, int(time.time())),
     )
     _conn.commit()
     _real_index[real_key] = fake
@@ -129,14 +164,15 @@ def lookup(fake: str, session_id: str) -> dict | None:
         ).fetchone()
         return {"real": real, "type": row["type"]} if row else None
 
-    # DB 조회
+    # DB 조회 (real 복호화)
     row = _conn.execute(
-        "SELECT real, type FROM mappings WHERE session_id=? AND fake=?",
+        "SELECT real_enc, nonce, type FROM mappings WHERE session_id=? AND fake=?",
         (session_id, fake),
     ).fetchone()
     if row:
-        _fake_index[(session_id, fake)] = row["real"]
-        return {"real": row["real"], "type": row["type"]}
+        real = _decrypt(row["real_enc"], row["nonce"])
+        _fake_index[(session_id, fake)] = real
+        return {"real": real, "type": row["type"]}
 
     return None
 
@@ -164,10 +200,11 @@ def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
             results.append({"value": value, "type_": type_, "fake": _real_index[real_key]})
             continue
 
-        # DB 조회
+        # DB 조회 (real_hash로 조회)
+        rh = _real_hash(value)
         row = _conn.execute(
-            "SELECT fake FROM mappings WHERE session_id=? AND real=? AND type=?",
-            (session_id, value, type_),
+            "SELECT fake FROM mappings WHERE session_id=? AND real_hash=? AND type=?",
+            (session_id, rh, type_),
         ).fetchone()
         if row:
             fake = row["fake"]
@@ -178,16 +215,17 @@ def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
 
         # 신규 생성
         fake = _generate_fake(value, type_, session_id)
+        real_enc, nonce = _encrypt(value)
         _real_index[real_key] = fake
         _fake_index[(session_id, fake)] = value
-        new_rows.append((session_id, fake, value, type_, now))
+        new_rows.append((session_id, fake, real_enc, nonce, rh, type_, now))
         results.append({"value": value, "type_": type_, "fake": fake})
 
     # 신규 항목만 일괄 INSERT (단일 트랜잭션)
     if new_rows:
         _conn.executemany(
-            "INSERT OR IGNORE INTO mappings (session_id, fake, real, type, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO mappings (session_id, fake, real_enc, nonce, real_hash, type, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             new_rows,
         )
         _conn.commit()
@@ -222,30 +260,28 @@ def lookup_batch(fakes: list[str], session_id: str) -> list[dict]:
         else:
             missing.append(fake)
 
-    # 캐시 미스 → DB에서 일괄 조회
+    # 캐시 미스 → DB에서 일괄 조회 (real 복호화)
     if missing:
         placeholders = ",".join("?" * len(missing))
         rows = _conn.execute(
-            f"SELECT fake, real, type FROM mappings "
+            f"SELECT fake, real_enc, nonce, type FROM mappings "
             f"WHERE session_id=? AND fake IN ({placeholders})",
             [session_id, *missing],
         ).fetchall()
         for row in rows:
-            _fake_index[(session_id, row["fake"])] = row["real"]
-            results.append({"fake": row["fake"], "real": row["real"], "type": row["type"]})
+            real = _decrypt(row["real_enc"], row["nonce"])
+            _fake_index[(session_id, row["fake"])] = real
+            results.append({"fake": row["fake"], "real": real, "type": row["type"]})
 
     return results
 
 
 def clear_session(session_id: str) -> None:
     """세션 종료 시 DB + 캐시 wipe."""
-    rows = _conn.execute(
-        "SELECT fake, real, type FROM mappings WHERE session_id=?",
-        (session_id,),
-    ).fetchall()
-    for row in rows:
-        _real_index.pop((session_id, row["real"], row["type"]), None)
-        _fake_index.pop((session_id, row["fake"]), None)
+    for key in [k for k in _real_index if k[0] == session_id]:
+        del _real_index[key]
+    for key in [k for k in _fake_index if k[0] == session_id]:
+        del _fake_index[key]
     _conn.execute("DELETE FROM mappings WHERE session_id=?", (session_id,))
     _conn.commit()
 
@@ -253,17 +289,26 @@ def clear_session(session_id: str) -> None:
 def get_session_mappings(session_id: str) -> list[dict]:
     """세션 매핑 전체 반환 — TUI·디버깅용."""
     rows = _conn.execute(
-        "SELECT session_id, fake, real, type, created_at "
+        "SELECT session_id, fake, real_enc, nonce, type, created_at "
         "FROM mappings WHERE session_id=? ORDER BY created_at",
         (session_id,),
     ).fetchall()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "session_id": row["session_id"],
+            "fake": row["fake"],
+            "real": _decrypt(row["real_enc"], row["nonce"]),
+            "type": row["type"],
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
 
 
 def debug_dump() -> None:
     """현재 DB 전체를 콘솔에 출력. 개발·디버깅용."""
     rows = _conn.execute(
-        "SELECT session_id, type, real, fake, created_at FROM mappings ORDER BY session_id, created_at"
+        "SELECT session_id, type, real_enc, nonce, fake, created_at FROM mappings ORDER BY session_id, created_at"
     ).fetchall()
     if not rows:
         print("[tokenizer] 저장된 매핑 없음")
@@ -272,7 +317,8 @@ def debug_dump() -> None:
     print(f"{'session':<12} {'type':<16} {'real':<30} {'fake':<30}")
     print("-" * 90)
     for r in rows:
-        print(f"{r['session_id']:<12} {r['type']:<16} {r['real'][:28]:<30} {r['fake'][:28]:<30}")
+        real = _decrypt(r["real_enc"], r["nonce"])
+        print(f"{r['session_id']:<12} {r['type']:<16} {real[:28]:<30} {r['fake'][:28]:<30}")
 
     if _DEBUG:
         print(f"\n[디버그 모드] 파일 경로: {_DB_PATH}")
