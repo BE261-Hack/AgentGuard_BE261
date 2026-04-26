@@ -1,3 +1,6 @@
+# 데모 스크립트 (로컬 전용)
+demo_tokenizer.py
+
 # 환경변수 (API 키 절대 올리면 안됨)
 .env
 
