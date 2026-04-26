@@ -2,21 +2,22 @@
 Module C — Format-preserving Tokenizer + SQLite 매핑 저장소.
 
 공개 인터페이스:
-  tokenize(value, type_, session_id) → str   # 진짜 → 가짜, 매핑 저장
-  restore(text, session_id) → str             # 텍스트 내 가짜 → 진짜 복원
+  tokenize(value, type_, session_id) → str    # 진짜 → 가짜, 매핑 저장
+  lookup(fake, session_id) → dict | None      # 가짜 → 원본 조회 (텍스트 처리는 A 책임)
   clear_session(session_id) → None            # 세션 매핑 삭제
-  get_session_mappings(session_id) → list     # 세션 매핑 조회 (TUI용)
+  get_session_mappings(session_id) → list     # 세션 매핑 전체 조회 (TUI용)
 
 설계:
-  - SQLite 영속 저장 (session_id 단위 격리)
-  - 인-메모리 인덱스를 캐시로 사용 (빠른 조회)
-  - 결정적 시드: 같은 (value, type_, session_id) → 항상 같은 가짜
+  - C는 저장/조회만 담당. 텍스트 파싱·재조립은 A 책임.
+  - tokenize(): 진짜값 → 가짜값 생성 + DB 저장
+  - lookup(): A가 찾은 가짜값 하나를 원본으로 역조회
+  - SQLite :memory: — 프로그램 종료 시 자동 휘발
+  - 인-메모리 캐시 dict — 반복 DB 쿼리 방지
 """
 from __future__ import annotations
 
 import hashlib
 import random
-import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -106,35 +107,131 @@ def tokenize(value: str, type_: str, session_id: str) -> str:
     return fake
 
 
-def restore(text: str, session_id: str) -> str:
-    """LLM 응답에서 가짜 값을 모두 원본으로 복원. 퍼지 매칭 포함."""
-    rows = _conn.execute(
-        "SELECT fake, real FROM mappings WHERE session_id=? "
-        "ORDER BY LENGTH(fake) DESC",  # 긴 것부터 → 부분 매칭 오류 방지
-        (session_id,),
-    ).fetchall()
-    if not rows:
-        return text
+def lookup(fake: str, session_id: str) -> dict | None:
+    """가짜값 하나를 원본으로 역조회.
 
-    out = text
-    for row in rows:
-        fake, real = row["fake"], row["real"]
+    A가 LLM 응답에서 가짜값을 발견했을 때 호출.
+    텍스트 치환은 A가 직접 처리.
 
-        # 정확 매칭
-        if fake in out:
-            out = out.replace(fake, real)
+    Returns:
+        {"real": str, "type": str}  — 매핑 존재 시
+        None                        — 매핑 없을 시
+    """
+    # 캐시 우선
+    real = _fake_index.get((session_id, fake))
+    if real is not None:
+        row = _conn.execute(
+            "SELECT type FROM mappings WHERE session_id=? AND fake=?",
+            (session_id, fake),
+        ).fetchone()
+        return {"real": real, "type": row["type"]} if row else None
+
+    # DB 조회
+    row = _conn.execute(
+        "SELECT real, type FROM mappings WHERE session_id=? AND fake=?",
+        (session_id, fake),
+    ).fetchone()
+    if row:
+        _fake_index[(session_id, fake)] = row["real"]
+        return {"real": row["real"], "type": row["type"]}
+
+    return None
+
+
+def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
+    """민감정보 여러 개를 한 번에 처리. 단일 DB 트랜잭션.
+
+    Args:
+        items:      [{"value": str, "type_": str}, ...]
+        session_id: 세션 식별자
+
+    Returns:
+        [{"value": str, "type_": str, "fake": str}, ...]  입력 순서 그대로
+    """
+    now = int(time.time())
+    results: list[dict] = []
+    new_rows: list[tuple] = []
+
+    for item in items:
+        value, type_ = item["value"], item["type_"]
+        real_key = (session_id, value, type_)
+
+        # 캐시 히트
+        if real_key in _real_index:
+            results.append({"value": value, "type_": type_, "fake": _real_index[real_key]})
             continue
 
-        # 퍼지 매칭: 공백·대시 변형 + 대소문자 무시 (6자 미만은 false positive 위험)
-        if len(fake) < 6:
+        # DB 조회
+        row = _conn.execute(
+            "SELECT fake FROM mappings WHERE session_id=? AND real=? AND type=?",
+            (session_id, value, type_),
+        ).fetchone()
+        if row:
+            fake = row["fake"]
+            _real_index[real_key] = fake
+            _fake_index[(session_id, fake)] = value
+            results.append({"value": value, "type_": type_, "fake": fake})
             continue
 
-        fuzzy = _to_fuzzy_pattern(fake)
-        new_out, n = fuzzy.subn(lambda _: real, out)
-        if n > 0:
-            out = new_out
+        # 신규 생성
+        fake = _generate_fake(value, type_, session_id)
+        _real_index[real_key] = fake
+        _fake_index[(session_id, fake)] = value
+        new_rows.append((session_id, fake, value, type_, now))
+        results.append({"value": value, "type_": type_, "fake": fake})
 
-    return out
+    # 신규 항목만 일괄 INSERT (단일 트랜잭션)
+    if new_rows:
+        _conn.executemany(
+            "INSERT OR IGNORE INTO mappings (session_id, fake, real, type, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            new_rows,
+        )
+        _conn.commit()
+
+    return results
+
+
+def lookup_batch(fakes: list[str], session_id: str) -> list[dict]:
+    """가짜값 여러 개를 한 번에 역조회.
+
+    Args:
+        fakes:      ["fake1", "fake2", ...]
+        session_id: 세션 식별자
+
+    Returns:
+        [{"fake": str, "real": str, "type": str}, ...]
+        매핑이 없는 fake는 결과에서 제외.
+    """
+    results: list[dict] = []
+    missing: list[str] = []
+
+    # 캐시에서 먼저 처리
+    for fake in fakes:
+        real = _fake_index.get((session_id, fake))
+        if real is not None:
+            row = _conn.execute(
+                "SELECT type FROM mappings WHERE session_id=? AND fake=?",
+                (session_id, fake),
+            ).fetchone()
+            if row:
+                results.append({"fake": fake, "real": real, "type": row["type"]})
+        else:
+            missing.append(fake)
+
+    # 캐시 미스 → DB에서 일괄 조회
+    if missing:
+        placeholders = ",".join("?" * len(missing))
+        rows = _conn.execute(
+            f"SELECT fake, real, type FROM mappings "
+            f"WHERE session_id=? AND fake IN ({placeholders})",
+            [session_id, *missing],
+        ).fetchall()
+        for row in rows:
+            _fake_index[(session_id, row["fake"])] = row["real"]
+            results.append({"fake": row["fake"], "real": row["real"], "type": row["type"]})
+
+    return results
 
 
 def clear_session(session_id: str) -> None:
@@ -185,12 +282,6 @@ def _deterministic_seed(value: str, type_: str, session_id: str) -> int:
     """같은 (value, type_, session_id) → 항상 같은 시드."""
     h = hashlib.sha256(f"{session_id}|{type_}|{value}".encode()).digest()
     return int.from_bytes(h[:8], "big")
-
-
-def _to_fuzzy_pattern(fake: str) -> re.Pattern:
-    """공백·대시가 사이 어디든 가능하게 + 대소문자 무시."""
-    flexible = r"[\s\-]*".join(re.escape(c) for c in fake)
-    return re.compile(flexible, re.IGNORECASE)
 
 
 def _rng(seed: int) -> random.Random:

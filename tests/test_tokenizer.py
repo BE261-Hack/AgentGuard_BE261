@@ -153,44 +153,40 @@ class TestMultiTurnConsistency:
         assert f1 == f2
 
 
-# ── Restore ──────────────────────────────────────────────────────────
+# ── Lookup ───────────────────────────────────────────────────────────
 
-class TestRestore:
-    def test_exact_match(self):
+class TestLookup:
+    def test_returns_real_and_type(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        text = f"이 키로 배포해줘: {fake}"
-        restored = tokenizer.restore(text, "s1")
-        assert "AKIAIOSFODNN7EXAMPLE" in restored
-        assert fake not in restored
+        result = tokenizer.lookup(fake, "s1")
+        assert result == {"real": "AKIAIOSFODNN7EXAMPLE", "type": T.AWS_ACCESS_KEY}
 
     def test_round_trip(self):
         original = "AKIAIOSFODNN7EXAMPLE"
         fake = tokenizer.tokenize(original, T.AWS_ACCESS_KEY, "s1")
-        restored = tokenizer.restore(fake, "s1")
-        assert restored == original
+        result = tokenizer.lookup(fake, "s1")
+        assert result["real"] == original
 
-    def test_other_session_not_restored(self):
+    def test_other_session_returns_none(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        restored = tokenizer.restore(fake, "s2")
-        assert restored == fake  # 다른 세션 → 변경 없음
+        result = tokenizer.lookup(fake, "s2")
+        assert result is None
 
-    def test_no_mapping_returns_text_as_is(self):
-        restored = tokenizer.restore("아무 변환도 없어야 함", "empty_session")
-        assert restored == "아무 변환도 없어야 함"
+    def test_unknown_fake_returns_none(self):
+        result = tokenizer.lookup("AKIA_NOT_EXIST", "s1")
+        assert result is None
 
-    def test_multiple_tokens_restored(self):
-        name_fake = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
+    def test_multiple_lookups(self):
+        name_fake  = tokenizer.tokenize("김민수",        T.KR_NAME,  "s1")
         phone_fake = tokenizer.tokenize("010-1234-5678", T.KR_PHONE, "s1")
-        text = f"{name_fake}님의 번호는 {phone_fake}입니다."
-        restored = tokenizer.restore(text, "s1")
-        assert "김민수" in restored
-        assert "010-1234-5678" in restored
+        assert tokenizer.lookup(name_fake,  "s1")["real"] == "김민수"
+        assert tokenizer.lookup(phone_fake, "s1")["real"] == "010-1234-5678"
 
-    def test_fuzzy_match_with_inserted_space(self):
+    def test_cache_miss_falls_back_to_db(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        spaced = fake[:10] + " " + fake[10:]
-        restored = tokenizer.restore(spaced, "s1")
-        assert "AKIAIOSFODNN7EXAMPLE" in restored
+        tokenizer._fake_index.clear()  # 캐시 강제 제거
+        result = tokenizer.lookup(fake, "s1")
+        assert result["real"] == "AKIAIOSFODNN7EXAMPLE"
 
 
 # ── 세션 격리 + 정리 ─────────────────────────────────────────────────
