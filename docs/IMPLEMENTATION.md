@@ -69,6 +69,7 @@ tui.py                         ← main.py가 import (별도 task)
 ```
 
 **규칙**:
+
 - `types.py`, `events.py`는 의존성 없음
 - 하위 모듈은 상위 모듈을 import하지 않는다 (예: `detection.py`가 `module_a/`를 import 금지)
 - `tui.py`는 다른 모듈을 직접 import하지 않고 이벤트 버스로만 통신
@@ -142,6 +143,7 @@ PROVIDER_OPENAI    = "openai"
 ```
 
 **약속 (계약)**:
+
 - 모든 타입 식별자는 **대문자 문자열**. 오타 방지를 위해 직접 문자열 리터럴 쓰지 말고 항상 import.
   - ✅ `from agentguard.types import KR_NAME` → `if d["type"] == KR_NAME:`
   - ❌ `if d["type"] == "kr_name":` (소문자 오타 위험)
@@ -220,22 +222,21 @@ async def consume() -> Event:
 - mitmproxy addon, detection, tokenizer 모두 sync 함수이므로 자연스럽게 `emit()` 호출.
 - TUI는 async 컨텍스트에서 `await consume()`으로 받는다.
 
-
 ### 3-1. 이벤트 페이로드 규칙
 
-| kind | payload |
-| --- | --- |
-| `request_start` | `request_id: str`, `provider: str`, `endpoint: str` |
-| `detection` | `request_id: str`, `type: str`, `count: int` |
-| `tokenize` | `request_id: str`, `type: str`, `fake_preview: str` (앞 8자) |
-| `tokenize_reuse` | `request_id: str`, `type: str` |
-| `request_sent` | `request_id: str`, `body_size: int` |
-| `response_received` | `request_id: str`, `body_size: int`, `latency_ms: int` |
-| `restore` | `request_id: str`, `count: int` |
-| `restore_fail` | `request_id: str`, `fake_token: str` |
-| `request_done` | `request_id: str`, `total_ms: int` |
-| `text_pair` | `request_id: str`, `direction: "outgoing"\|"incoming"`, `original: str`, `transformed: str` |
-| `error` | `request_id: str \| None`, `message: str`, `module: str` |
+| kind                | payload                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------- |
+| `request_start`     | `request_id: str`, `provider: str`, `endpoint: str`                                         |
+| `detection`         | `request_id: str`, `type: str`, `count: int`                                                |
+| `tokenize`          | `request_id: str`, `type: str`, `fake_preview: str` (앞 8자)                                |
+| `tokenize_reuse`    | `request_id: str`, `type: str`                                                              |
+| `request_sent`      | `request_id: str`, `body_size: int`                                                         |
+| `response_received` | `request_id: str`, `body_size: int`, `latency_ms: int`                                      |
+| `restore`           | `request_id: str`, `count: int`                                                             |
+| `restore_fail`      | `request_id: str`, `fake_token: str`                                                        |
+| `request_done`      | `request_id: str`, `total_ms: int`                                                          |
+| `text_pair`         | `request_id: str`, `direction: "outgoing"\|"incoming"`, `original: str`, `transformed: str` |
+| `error`             | `request_id: str \| None`, `message: str`, `module: str`                                    |
 
 **프라이버시**: 일반 이벤트의 `payload`에는 절대 평문 real 값을 넣지 않는다. 가짜만 노출 가능.
 
@@ -306,6 +307,7 @@ addons = [ProxyCore()]
 ```
 
 **실행**:
+
 ```bash
 AGENTGUARD_SESSION_ID=$(uuidgen | head -c8) \
     mitmdump -s agentguard/module_a/addon.py --listen-port 8080
@@ -595,6 +597,7 @@ def _extract_anthropic_response(body: dict) -> list[tuple[JsonPath, str]]:
 **왜 이게 핵심인가**:
 
 기존 Anthropic API 호출은 SSE(Server-Sent Events) 스트리밍이 기본. 응답이 토큰 단위로 청크로 와서 fake 토큰이 청크 경계에 걸쳐 쪼개짐:
+
 ```
 청크1: "...키는 AKIAF"
 청크2: "AKE12345ABC"
@@ -602,11 +605,13 @@ def _extract_anthropic_response(body: dict) -> list[tuple[JsonPath, str]]:
 ```
 
 `stream: false` 강제하면:
+
 - 응답이 일반 JSON `{"content": [{"type": "text", "text": "..."}]}` 한 번에 도착
 - mitmproxy의 `flow.response.content`에 완전한 본문이 채워진 상태로 `response()` hook 호출
 - SSE 파서/재직렬화 코드 200줄+ 절약
 
 **한 줄 변경**:
+
 ```python
 if body.get("stream"):
     body["stream"] = False
@@ -625,6 +630,7 @@ HTTPS_PROXY=http://localhost:8080 claude code "hello"
 ```
 
 **확인 사항**:
+
 - mitmproxy 콘솔에 요청 잡힘 → ✅
 - `stream: true`로 보낸 요청을 mitmproxy에서 `stream: false`로 변조해도 claude code가 정상 출력 → ✅
 - 출력에 텍스트가 한 번에 도착(타이핑 효과 X) → 정상
@@ -633,16 +639,16 @@ HTTPS_PROXY=http://localhost:8080 claude code "hello"
 
 ### 4-8. 입출력 계약 (요약)
 
-| 호출 | 입력 | 출력 | 부작용 |
-| --- | --- | --- | --- |
-| `ProxyCore.request(flow)` | `flow.request` (raw) | (반환 없음) | flow 변조, emit |
-| `ProxyCore.response(flow)` | `flow.response` (raw) | (반환 없음) | flow 변조, emit |
-| `pipeline.process_request(flow, sid)` | `flow, str` | (반환 없음) | flow 변조, emit, B/C 호출 |
-| `pipeline.process_response(flow, sid)` | `flow, str` | (반환 없음) | flow 변조, emit, C 호출 |
-| `api_parser.identify_api(request)` | `http.Request` | `str \| None` | 없음 |
-| `api_parser.extract_request_texts(body, api)` | `dict, str` | `list[tuple[path, str]]` | 없음 |
-| `api_parser.extract_response_texts(body, api)` | `dict, str` | `list[tuple[path, str]]` | 없음 |
-| `api_parser.set_by_path(body, path, value)` | `dict, list, str` | `None` (in-place) | body 변경 |
+| 호출                                           | 입력                  | 출력                     | 부작용                    |
+| ---------------------------------------------- | --------------------- | ------------------------ | ------------------------- |
+| `ProxyCore.request(flow)`                      | `flow.request` (raw)  | (반환 없음)              | flow 변조, emit           |
+| `ProxyCore.response(flow)`                     | `flow.response` (raw) | (반환 없음)              | flow 변조, emit           |
+| `pipeline.process_request(flow, sid)`          | `flow, str`           | (반환 없음)              | flow 변조, emit, B/C 호출 |
+| `pipeline.process_response(flow, sid)`         | `flow, str`           | (반환 없음)              | flow 변조, emit, C 호출   |
+| `api_parser.identify_api(request)`             | `http.Request`        | `str \| None`            | 없음                      |
+| `api_parser.extract_request_texts(body, api)`  | `dict, str`           | `list[tuple[path, str]]` | 없음                      |
+| `api_parser.extract_response_texts(body, api)` | `dict, str`           | `list[tuple[path, str]]` | 없음                      |
+| `api_parser.set_by_path(body, path, value)`    | `dict, list, str`     | `None` (in-place)        | body 변경                 |
 
 ### 4-9. 에러 처리 정책
 
@@ -857,6 +863,7 @@ def detect(text: str) -> list[dict]:
 ```
 
 **계약**:
+
 - 입력에 매치가 없으면 빈 리스트 반환
 - 결과는 반드시 `start` 오름차순 정렬
 - 오버랩 발생 시: confidence 높은 것 우선, 같으면 더 긴 매치 우선
@@ -1062,6 +1069,7 @@ def _detect_presidio(text: str) -> list[dict]:
 ### 5-7. 한국어 이름 탐지
 
 **알고리즘**:
+
 1. 빈도 높은 한국 성씨 100개 (간소화 버전 ~80개) 로드
 2. 정규식으로 성씨 + 1~2글자 후보 추출
 3. 호칭/문맥에 따라 confidence 가산점
@@ -1207,12 +1215,12 @@ def _resolve_overlaps(detections: list[dict]) -> list[dict]:
 
 ### 5-9. 입출력 계약 (요약)
 
-| 호출 | 입력 | 출력 | 부작용 |
-| --- | --- | --- | --- |
-| `detect(text)` | str | `list[dict]` (start asc 정렬) | 첫 호출에 Presidio lazy init |
-| `_validate_rrn(s)` | str | bool | 없음 |
-| `_validate_brn(s)` | str | bool | 없음 |
-| `_shannon_entropy(s)` | str | float (bits/char) | 없음 |
+| 호출                  | 입력 | 출력                          | 부작용                       |
+| --------------------- | ---- | ----------------------------- | ---------------------------- |
+| `detect(text)`        | str  | `list[dict]` (start asc 정렬) | 첫 호출에 Presidio lazy init |
+| `_validate_rrn(s)`    | str  | bool                          | 없음                         |
+| `_validate_brn(s)`    | str  | bool                          | 없음                         |
+| `_shannon_entropy(s)` | str  | float (bits/char)             | 없음                         |
 
 ### 5-10. 테스트
 
@@ -1429,6 +1437,7 @@ def restore(text: str, session_id: str) -> str:
 ```
 
 **계약**:
+
 - `tokenize()`는 단일 값에 대해 호출 (text 단위 아님). pipeline.py가 detection 1개씩 호출.
 - 같은 세션에서 같은 (value, type) 입력은 항상 같은 fake 반환 (멀티턴 일관성).
 - `restore()`는 매핑 DB 조회 시 `session_id`로 스코프 제한. 다른 세션 매핑은 보지 않음.
@@ -1739,6 +1748,7 @@ def test_rrn_synthesis_validity():
 **필요 시점**: 사용자가 cmux 세션을 재시작해도 매핑이 살아있어야 할 때.
 
 **구현 개요**:
+
 ```python
 # agentguard/tokenizer_db.py (v2 — 별도 파일로 분리)
 import keyring
@@ -1774,6 +1784,7 @@ def save_mapping_encrypted(session_id, fake, real, type_, key):
 ```
 
 **스키마**:
+
 ```sql
 CREATE TABLE mappings (
     session_id TEXT,
@@ -1790,11 +1801,11 @@ CREATE TABLE mappings (
 
 ### 6-7. 입출력 계약 (요약)
 
-| 호출 | 입력 | 출력 | 부작용 |
-| --- | --- | --- | --- |
-| `tokenize(value, type, session_id)` | str, str, str | str (가짜) | _mappings 갱신, emit |
-| `restore(text, session_id)` | str, str | str (복원본) | emit (실패 시) |
-| `clear_session(session_id)` | str | None | _mappings에서 제거 |
+| 호출                                | 입력          | 출력         | 부작용                |
+| ----------------------------------- | ------------- | ------------ | --------------------- |
+| `tokenize(value, type, session_id)` | str, str, str | str (가짜)   | \_mappings 갱신, emit |
+| `restore(text, session_id)`         | str, str      | str (복원본) | emit (실패 시)        |
+| `clear_session(session_id)`         | str           | None         | \_mappings에서 제거   |
 
 ### 6-8. 테스트
 
@@ -1947,6 +1958,7 @@ async def run_tui(session_id: str = "") -> None:
 ```
 
 **계약**:
+
 - TUI는 다른 비즈니스 모듈(proxy/detector/tokenizer/database)을 **직접 import 하지 않는다**. `events.py`의 `consume()`만 사용.
 - 종료: 사용자가 `Ctrl+C` 누르거나 main이 task cancel.
 - 이벤트 처리 실패가 TUI 전체 멈춤으로 이어지지 않게 try/except로 감쌈.
@@ -2336,13 +2348,13 @@ async def run_replay(log_path: Path, session_id: str = "replay",
 
 ### 7-8. 입출력 계약 (요약)
 
-| 호출 | 입력 | 출력 | 부작용 |
-| --- | --- | --- | --- |
-| `run_tui(session_id)` | `str` | (반환 없음, 무한 루프) | 터미널 화면 갱신 |
-| `run_replay(log_path, session_id, speed)` | `Path, str, float` | (반환 없음) | 터미널 화면 갱신 |
-| `TUIState.apply(event)` | `Event` | `None` (in-place) | state 갱신 |
-| `_render_header / _left / _right / _footer(state)` | `TUIState` | `Panel` | 없음 (순수) |
-| `_format_payload(kind, payload)` | `str, dict` | `str` | 없음 (순수) |
+| 호출                                               | 입력               | 출력                   | 부작용           |
+| -------------------------------------------------- | ------------------ | ---------------------- | ---------------- |
+| `run_tui(session_id)`                              | `str`              | (반환 없음, 무한 루프) | 터미널 화면 갱신 |
+| `run_replay(log_path, session_id, speed)`          | `Path, str, float` | (반환 없음)            | 터미널 화면 갱신 |
+| `TUIState.apply(event)`                            | `Event`            | `None` (in-place)      | state 갱신       |
+| `_render_header / _left / _right / _footer(state)` | `TUIState`         | `Panel`                | 없음 (순수)      |
+| `_format_payload(kind, payload)`                   | `str, dict`        | `str`                  | 없음 (순수)      |
 
 ### 7-9. 테스트
 
@@ -2502,6 +2514,7 @@ class TestFormatPayload:
 Phase 1 (09:15 ~ 11:00) 동안 **Module A 담당자가 B/C 완성을 안 기다리고** 독립 개발할 수 있게 하는 가짜 모듈. 11:00 체크포인트에서 A가 mocks를 import해서 1회 왕복 성공시키는 것이 마지노선 (ARCHITECTURE.md §11-2).
 
 Phase 2 시작(11:30) 시점에 A는 import 경로를 진짜 모듈로 교체:
+
 ```python
 # Phase 1: from agentguard.mocks import detection_mock as detection
 # Phase 2: from agentguard import detection
@@ -2630,12 +2643,14 @@ from agentguard import tokenizer
 ```
 
 **검증 방법**:
+
 - Phase 2 첫 머지 직후 `python -c "from agentguard import detection, tokenizer"` 실행해서 import 에러 없는지 확인
 - mocks/는 실패 시 즉시 되돌릴 수 있는 보험으로 보존 (해커톤 끝까지 삭제하지 않음)
 
 ### 8-6. 왜 mock인가 (vs `if MOCK_MODE:` 분기)
 
 분기보다 별도 모듈이 나은 이유:
+
 - **명시성**: import 경로 1줄만 보면 진짜인지 가짜인지 명확
 - **격리**: mock 코드가 진짜 모듈을 오염시키지 않음
 - **삭제 용이**: Phase 4 정리 단계에서 mocks/ 폴더 통째로 삭제 가능 (또는 그대로 둠)
@@ -2791,18 +2806,18 @@ if __name__ == "__main__":
 
 ## 10. 모듈 간 통합 인터페이스 — 한 번에 보기
 
-| 호출 | from → to | 시그니처 |
-| --- | --- | --- |
-| `detect(text)` | module_a/pipeline.py → detection.py | `(str) → list[dict]` |
-| `tokenize(value, type, session_id)` | module_a/pipeline.py → tokenizer.py | `(str, str, str) → str` |
-| `restore(text, session_id)` | module_a/pipeline.py → tokenizer.py | `(str, str) → str` |
-| `clear_session(session_id)` | main.py → tokenizer.py | `(str) → None` |
-| `identify_api(request)` | pipeline.py → api_parser.py | `(http.Request) → str \| None` |
-| `extract_request_texts(body, api)` | pipeline.py → api_parser.py | `(dict, str) → list[tuple[path, str]]` |
-| `extract_response_texts(body, api)` | pipeline.py → api_parser.py | `(dict, str) → list[tuple[path, str]]` |
-| `set_by_path(body, path, value)` | pipeline.py → api_parser.py | `(dict, list, str) → None` (in-place) |
-| `emit(kind, **payload)` | A/B/C → events.py | `(str, **dict) → None` |
-| `consume()` | tui.py → events.py | `() → Event` (async) |
+| 호출                                | from → to                           | 시그니처                               |
+| ----------------------------------- | ----------------------------------- | -------------------------------------- |
+| `detect(text)`                      | module_a/pipeline.py → detection.py | `(str) → list[dict]`                   |
+| `tokenize(value, type, session_id)` | module_a/pipeline.py → tokenizer.py | `(str, str, str) → str`                |
+| `restore(text, session_id)`         | module_a/pipeline.py → tokenizer.py | `(str, str) → str`                     |
+| `clear_session(session_id)`         | main.py → tokenizer.py              | `(str) → None`                         |
+| `identify_api(request)`             | pipeline.py → api_parser.py         | `(http.Request) → str \| None`         |
+| `extract_request_texts(body, api)`  | pipeline.py → api_parser.py         | `(dict, str) → list[tuple[path, str]]` |
+| `extract_response_texts(body, api)` | pipeline.py → api_parser.py         | `(dict, str) → list[tuple[path, str]]` |
+| `set_by_path(body, path, value)`    | pipeline.py → api_parser.py         | `(dict, list, str) → None` (in-place)  |
+| `emit(kind, **payload)`             | A/B/C → events.py                   | `(str, **dict) → None`                 |
+| `consume()`                         | tui.py → events.py                  | `() → Event` (async)                   |
 
 ### 10-1. 통합 시나리오 (Phase 2 ~ 3)
 
@@ -2873,6 +2888,7 @@ agentguard = "main:main"
 ```
 
 `uv add` 명령으로 동일 결과:
+
 ```bash
 uv add mitmproxy presidio-analyzer presidio-anonymizer faker rich
 uv add --dev pytest ruff
@@ -2890,7 +2906,7 @@ uv add --dev pytest ruff
 - `tests/test_tokenizer.py`: format 보존, 결정성, RRN/BRN 체크섬, 라운드 트립, 세션 격리
 - `tests/test_pipeline.py`: mock flow로 stream=false 강제, AWS 키 치환 라운드 트립
 - `tests/test_api_parser.py`: Anthropic 요청/응답 텍스트 추출, set_by_path
-- `tests/test_tui.py`: TUIState.apply, _format_payload (순수 함수)
+- `tests/test_tui.py`: TUIState.apply, \_format_payload (순수 함수)
 
 ### 12-2. 통합 테스트
 
@@ -2914,34 +2930,34 @@ uv add --dev pytest ruff
 
 각 담당자가 11:00까지 반드시 완성해야 하는 최소 결과물:
 
-| 모듈 | Phase 1 산출물 |
-| --- | --- |
-| **A** | `addon.py` + `pipeline.py` + `api_parser.py` 동작. `agentguard.mocks` import해서 1회 왕복 성공 (claude code → 프록시 → Anthropic). stream=false 강제 검증됨. |
-| **B** | `detect(text) → list[dict]` 시그니처 + AWS_ACCESS_KEY + KR_PHONE + KR_NAME + KR_RRN 4가지 동작. |
-| **C** | `tokenize(value, type, session_id) → str`, `restore(text, session_id) → str` 시그니처 + AWS_ACCESS_KEY + KR_NAME 2가지 동작. in-memory dict. |
-| **D** | `run_tui()` 더미 — 이벤트 1개라도 받아서 화면에 출력. TUIState 카운터 5종 처리. |
-| **공통** | `types.py` (문자열 상수), `events.py` (emit/consume), `mocks/` 완성. 모든 모듈이 import 가능. |
+| 모듈     | Phase 1 산출물                                                                                                                                               |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **A**    | `addon.py` + `pipeline.py` + `api_parser.py` 동작. `agentguard.mocks` import해서 1회 왕복 성공 (claude code → 프록시 → Anthropic). stream=false 강제 검증됨. |
+| **B**    | `detect(text) → list[dict]` 시그니처 + AWS_ACCESS_KEY + KR_PHONE + KR_NAME + KR_RRN 4가지 동작.                                                              |
+| **C**    | `tokenize(value, type, session_id) → str`, `restore(text, session_id) → str` 시그니처 + AWS_ACCESS_KEY + KR_NAME 2가지 동작. in-memory dict.                 |
+| **D**    | `run_tui()` 더미 — 이벤트 1개라도 받아서 화면에 출력. TUIState 카운터 5종 처리.                                                                              |
+| **공통** | `types.py` (문자열 상수), `events.py` (emit/consume), `mocks/` 완성. 모든 모듈이 import 가능.                                                                |
 
 ---
 
 ## 14. 흔한 실수 방지
 
-| 함정 | 대응 |
-| --- | --- |
-| `types.py` 변경 후 다른 모듈에 안 알림 | 변경 시 Slack/회의에 즉시 공유 |
-| Detection dict의 키 누락/오타 (`"start"` vs `"begin"` 등) | `agentguard.types`의 5-key 계약 준수, 항상 import한 상수로 비교 |
-| 인덱스 변환 시 (앞에서 → 뒤로 자르기) | pipeline.py에서 detection들을 **반드시 뒤에서부터** 치환 (인덱스 깨짐 방지) |
-| Detection dict에서 attr 접근 시도 (`d.start`) | dict이므로 `d["start"]` 만 가능 |
-| `body["stream"] = False` 변경을 까먹음 | pipeline.py 시작부에 무조건 박아두기 |
-| body 변조 후 `flow.request.content` 갱신 누락 | `json.dumps(body, ensure_ascii=False).encode("utf-8")` 까지 해야 반영됨 |
-| `ensure_ascii=True` (기본값)로 한국어 escape | 반드시 `ensure_ascii=False` |
-| 실제 Anthropic API 호출이 데모 중 실패 | Phase 4에서 mock 응답 fallback 준비 |
-| Faker `ko_KR` 이름이 너무 자주 같은 이름 나옴 | 시드를 충분히 큰 정수로 (`_deterministic_seed`는 64bit) |
-| 정규식이 본문 전체에서 매칭 안 됨 | `re.MULTILINE`, `re.DOTALL` 적절히 사용 |
-| 퍼지 매칭이 짧은 fake에 false positive | `len(fake) < 6`이면 정확 매칭만 (tokenizer.py에 이미 반영) |
-| RRN 합성 시 mm를 1~12로 만들어 진짜와 충돌 | mm는 13~19만 사용 (`_fake_korean_rrn`에 강제) |
-| Mock B/C 사용 후 진짜 import 교체 안 함 | Phase 2 시작 시 `agentguard.mocks` import → `agentguard.detection`/`tokenizer`로 교체 |
-| TUI에서 평문 real을 다른 데로 흘림 | `text_pair` 이벤트 외에는 평문 노출 금지 (events.py §3-1 프라이버시 규칙) |
+| 함정                                                      | 대응                                                                                  |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `types.py` 변경 후 다른 모듈에 안 알림                    | 변경 시 Slack/회의에 즉시 공유                                                        |
+| Detection dict의 키 누락/오타 (`"start"` vs `"begin"` 등) | `agentguard.types`의 5-key 계약 준수, 항상 import한 상수로 비교                       |
+| 인덱스 변환 시 (앞에서 → 뒤로 자르기)                     | pipeline.py에서 detection들을 **반드시 뒤에서부터** 치환 (인덱스 깨짐 방지)           |
+| Detection dict에서 attr 접근 시도 (`d.start`)             | dict이므로 `d["start"]` 만 가능                                                       |
+| `body["stream"] = False` 변경을 까먹음                    | pipeline.py 시작부에 무조건 박아두기                                                  |
+| body 변조 후 `flow.request.content` 갱신 누락             | `json.dumps(body, ensure_ascii=False).encode("utf-8")` 까지 해야 반영됨               |
+| `ensure_ascii=True` (기본값)로 한국어 escape              | 반드시 `ensure_ascii=False`                                                           |
+| 실제 Anthropic API 호출이 데모 중 실패                    | Phase 4에서 mock 응답 fallback 준비                                                   |
+| Faker `ko_KR` 이름이 너무 자주 같은 이름 나옴             | 시드를 충분히 큰 정수로 (`_deterministic_seed`는 64bit)                               |
+| 정규식이 본문 전체에서 매칭 안 됨                         | `re.MULTILINE`, `re.DOTALL` 적절히 사용                                               |
+| 퍼지 매칭이 짧은 fake에 false positive                    | `len(fake) < 6`이면 정확 매칭만 (tokenizer.py에 이미 반영)                            |
+| RRN 합성 시 mm를 1~12로 만들어 진짜와 충돌                | mm는 13~19만 사용 (`_fake_korean_rrn`에 강제)                                         |
+| Mock B/C 사용 후 진짜 import 교체 안 함                   | Phase 2 시작 시 `agentguard.mocks` import → `agentguard.detection`/`tokenizer`로 교체 |
+| TUI에서 평문 real을 다른 데로 흘림                        | `text_pair` 이벤트 외에는 평문 노출 금지 (events.py §3-1 프라이버시 규칙)             |
 
 ---
 
@@ -2973,6 +2989,6 @@ uv add --dev pytest ruff
 
 ## 16. 작성/수정 이력
 
-| 날짜 | 변경 |
-| --- | --- |
+| 날짜       | 변경      |
+| ---------- | --------- |
 | 2026-04-26 | 초안 작성 |
