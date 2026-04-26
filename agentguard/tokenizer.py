@@ -63,6 +63,9 @@ def _init_db(conn: sqlite3.Connection) -> None:
 _conn = _get_conn()
 _init_db(_conn)
 
+# 프로그램 실행마다 새로 생성 → 같은 real이라도 실행마다 다른 fake
+_RUNTIME_SALT = _os.urandom(8).hex()
+
 # ── 인-메모리 캐시 ──────────────────────────────────────────────────
 # (session_id, real, type_) → fake
 _real_index: dict[tuple[str, str, str], str] = {}
@@ -279,8 +282,8 @@ def debug_dump() -> None:
 # ── 내부 유틸 ───────────────────────────────────────────────────────
 
 def _deterministic_seed(value: str, type_: str, session_id: str) -> int:
-    """같은 (value, type_, session_id) → 항상 같은 시드."""
-    h = hashlib.sha256(f"{session_id}|{type_}|{value}".encode()).digest()
+    """실행마다 다른 fake, 같은 실행 내 같은 값은 항상 같은 fake."""
+    h = hashlib.sha256(f"{_RUNTIME_SALT}|{session_id}|{type_}|{value}".encode()).digest()
     return int.from_bytes(h[:8], "big")
 
 
