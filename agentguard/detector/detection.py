@@ -270,9 +270,10 @@ _ENV_PATTERNS: list[tuple[str, re.Pattern, float]] = [
      0.95),
 
     # 범용 고엔트로피 시크릿 (SECRET, TOKEN, PASSWORD, PRIVATE_KEY 이름 가진 env 변수)
+    # (?m)^[ \t]* → 줄 시작에서만 매칭 (대화 중간 "TOKEN: xxx" 오탐 방지)
     (T.GENERIC_API_KEY,
      re.compile(
-         r"(?i)(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|PRIVATE_KEY|API_KEY)"
+         r"(?im)^[ \t]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|PRIVATE_KEY|API_KEY)"
          r"(?:_[A-Z0-9_]*)?\s*[=:]\s*([^\s\n\"'`]{16,})"
      ),
      0.80),
@@ -383,8 +384,9 @@ KOREAN_SURNAMES: list[str] = [
 # 일반 단어 중 성씨로 시작하는 것들 (오탐 방지)
 NAME_BLACKLIST: set[str] = {
     "이것", "이거", "이번", "이전", "이후", "이상", "이하", "이런", "이래",
+    "이름", "이미", "이유", "이제",
     "박스", "박수", "박해", "박살", "박자",
-    "정말", "정확", "정도", "정부", "정책", "정치", "정신",
+    "정말", "정확", "정도", "정부", "정책", "정치", "정신", "정보", "정상",
     "강력", "강조", "강원", "강의",
     "한국", "한번", "한참", "한쪽", "한편", "한해",
     "안녕", "안전", "안내", "안쪽", "안주",
@@ -404,6 +406,16 @@ NAME_BLACKLIST: set[str] = {
     "현재", "현실", "현금", "현장",
     "최근", "최고", "최대", "최소", "최선",
     "도움", "도시", "도서", "도구", "도착",
+    "서비", "서류", "서버",
+    "배송", "배포", "배치",
+    "노력", "노출", "노트",
+    "연락", "연구", "연습", "연결", "연동", "연산",
+    "임시", "임무", "임포",
+    "장소", "장점", "장치", "장애",
+    "조회", "조합", "조작",
+    "권한", "권장",
+    "황당",
+    "하나", "하위", "하지",
 }
 
 # 호칭/문맥 가산점
@@ -435,10 +447,10 @@ def _detect_korean(text: str) -> list[dict]:
 
         if len(candidate) < 2:
             continue
-        if candidate in NAME_BLACKLIST:
+        if candidate in NAME_BLACKLIST or candidate[:2] in NAME_BLACKLIST:
             continue
 
-        conf = 0.60
+        conf = 0.65
 
         # 가산점: 뒤 호칭 (공백 한 칸 허용, 예: "김민수 님", "김민수 고객님")
         tail = text[m.end():m.end() + 8]
