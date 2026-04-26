@@ -12,10 +12,19 @@ _PROVIDER_HOSTS: dict[str, str] = {
     "api.anthropic.com": PROVIDER_ANTHROPIC,
 }
 
+# reverse mode에서는 host가 localhost가 됨 → path만으로 Anthropic 식별
+_LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+
 
 def identify_api(request: http.Request) -> str | None:
     host = request.pretty_host
+    # forward proxy: 진짜 호스트
     provider = _PROVIDER_HOSTS.get(host)
+    # reverse proxy: localhost로 들어오므로 path 기반 추론
+    if provider is None and host in _LOCAL_HOSTS:
+        if request.path.startswith("/v1/messages"):
+            return PROVIDER_ANTHROPIC
+        return None
     if not provider:
         return None
     if provider == PROVIDER_ANTHROPIC and not request.path.startswith("/v1/messages"):

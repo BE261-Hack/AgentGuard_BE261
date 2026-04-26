@@ -17,7 +17,13 @@ async def _run_proxy(session_id: str) -> None:
     from mitmproxy.tools.dump import DumpMaster
     from agentguard.proxy.addon import ProxyCore
 
+    # 기본 reverse 모드: claude code의 native fetch가 HTTPS_PROXY를 무시하므로
+    # ANTHROPIC_BASE_URL=http://localhost:8080 → reverse upstream → api.anthropic.com
+    mode = os.environ.get("AGENTGUARD_MODE", "reverse")
     opts = options.Options(listen_host="127.0.0.1", listen_port=8080)
+    if mode == "reverse":
+        opts.update(mode=["reverse:https://api.anthropic.com"])
+
     master = DumpMaster(opts, with_termlog=False, with_dumper=False)
     master.addons.add(ProxyCore())
     try:
