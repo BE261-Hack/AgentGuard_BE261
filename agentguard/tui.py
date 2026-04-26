@@ -20,7 +20,8 @@ from rich.text import Text
 from agentguard.events import consume
 
 MAX_LOG = 30
-MAX_PAIR = 5
+MAX_PAIR = 3
+PREVIEW_LEN = 240
 
 _ICONS = {
     "request_start":    ("🟢", "bold green"),
@@ -99,10 +100,16 @@ def _make_pair_panel(pairs: deque) -> Panel:
         else:
             label_o, label_t = "[magenta]응답 원본[/magenta]", "[green]복원 결과[/green]"
         lines.append_text(Text.from_markup(f"  {label_o}: "))
-        lines.append(original[:80] + ("…" if len(original) > 80 else ""), style="dim")
+        lines.append(
+            original[:PREVIEW_LEN] + ("…" if len(original) > PREVIEW_LEN else ""),
+            style="dim",
+        )
         lines.append("\n")
         lines.append_text(Text.from_markup(f"  {label_t}: "))
-        lines.append(transformed[:80] + ("…" if len(transformed) > 80 else ""), style="bold")
+        lines.append(
+            transformed[:PREVIEW_LEN] + ("…" if len(transformed) > PREVIEW_LEN else ""),
+            style="bold",
+        )
         lines.append("\n\n")
     return Panel(lines, title="[bold]치환/복원 미리보기[/bold]", border_style="cyan", padding=(0, 1))
 
@@ -145,8 +152,8 @@ async def run_tui(session_id: str, master: Any = None) -> None:
             Layout(_make_stats_panel(stats), name="footer", size=4),
         )
         layout["body"].split_row(
-            Layout(_make_log_panel(log), name="log", ratio=3),
-            Layout(_make_pair_panel(pairs), name="pair", ratio=2),
+            Layout(_make_log_panel(log), name="log", ratio=2),
+            Layout(_make_pair_panel(pairs), name="pair", ratio=3),
         )
         return layout
 
