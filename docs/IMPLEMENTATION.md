@@ -34,19 +34,23 @@ agentguard/
 │   ├── test_tokenizer.py
 │   ├── test_pipeline.py       ← Module A 테스트
 │   ├── test_api_parser.py
+│   ├── test_turn_cache.py     ← ★ 캐시 테스트 (신규)
+│   ├── test_policy.py         ← ★ 정책 테스트 (신규)
 │   ├── test_tui.py
 │   └── fixtures/
 └── agentguard/
     ├── __init__.py
     ├── types.py               # ★ 공통 타입 식별자 (문자열 상수)
     ├── events.py              # ★ 공통 이벤트 버스
-    ├── proxy/              # Module A (3-파일 분리)
+    ├── turn_cache.py          # ★ 멀티턴 캐시 (신규)
+    ├── policy.py              # ★ Server tool 정책 (신규)
+    ├── module_a/              # Module A (3-파일 분리)
     │   ├── __init__.py
     │   ├── addon.py           # mitmproxy 진입점 (~30줄)
-    │   ├── pipeline.py        # 요청/응답 흐름 조율 (~120줄)
+    │   ├── pipeline.py        # 요청/응답 흐름 조율 (~150줄, 캐시+정책 통합)
     │   └── api_parser.py      # API 본문 파싱/재조립 (~120줄)
-    ├── detection.py           # Module B
-    ├── tokenizer.py           # Module C
+    ├── detection.py           # Module B (detect_batch + 단일 wrapper)
+    ├── tokenizer.py           # Module C (SQLite :memory: + batch)
     ├── tui.py                 # Module D
     └── mocks/                 # ★ Phase 1용 (A 독립 개발)
         ├── __init__.py
@@ -57,22 +61,23 @@ agentguard/
 ### 1-1. 모듈 간 import 규칙
 
 ```
-types.py, events.py            ← 모두가 import (순환 참조 방지, 의존성 없음)
+types.py, events.py, turn_cache.py, policy.py  ← 모두가 import (의존성 없음 또는 stdlib만)
        ↑
-detection.py                   ← module_a/pipeline.py가 import
-tokenizer.py                   ← module_a/pipeline.py가 import
+detection.py                                    ← module_a/pipeline.py가 import
+tokenizer.py                                    ← module_a/pipeline.py가 import
        ↑
-module_a/addon.py              ← mitmproxy가 직접 로드
-module_a/pipeline.py           ← addon.py가 import
-module_a/api_parser.py         ← pipeline.py가 import
-tui.py                         ← main.py가 import (별도 task)
+module_a/addon.py                               ← mitmproxy가 직접 로드
+module_a/pipeline.py                            ← addon.py가 import (turn_cache, policy, detection, tokenizer 모두 사용)
+module_a/api_parser.py                          ← pipeline.py가 import
+tui.py                                          ← main.py가 import (별도 task)
 ```
 
 **규칙**:
-
-- `types.py`, `events.py`는 의존성 없음
+- `types.py`, `events.py`, `turn_cache.py`, `policy.py`는 외부 의존성 없음 (stdlib만)
 - 하위 모듈은 상위 모듈을 import하지 않는다 (예: `detection.py`가 `module_a/`를 import 금지)
 - `tui.py`는 다른 모듈을 직접 import하지 않고 이벤트 버스로만 통신
+- `turn_cache.py`는 detection/tokenizer/storage 어디에도 속하지 않는 독립 컴포넌트 — A의 pipeline에서만 사용
+- `policy.py`도 독립 컴포넌트 — A의 pipeline에서만 호출, 시작 시 환경변수 1회 읽고 고정
 - Phase 1에 A 담당자는 `mocks/detection_mock.py`, `mocks/tokenizer_mock.py`를 import해서 B/C 완성을 안 기다리고 개발
 
 ---
@@ -143,7 +148,6 @@ PROVIDER_OPENAI    = "openai"
 ```
 
 **약속 (계약)**:
-
 - 모든 타입 식별자는 **대문자 문자열**. 오타 방지를 위해 직접 문자열 리터럴 쓰지 말고 항상 import.
   - ✅ `from agentguard.types import KR_NAME` → `if d["type"] == KR_NAME:`
   - ❌ `if d["type"] == "kr_name":` (소문자 오타 위험)
@@ -222,25 +226,676 @@ async def consume() -> Event:
 - mitmproxy addon, detection, tokenizer 모두 sync 함수이므로 자연스럽게 `emit()` 호출.
 - TUI는 async 컨텍스트에서 `await consume()`으로 받는다.
 
+
 ### 3-1. 이벤트 페이로드 규칙
 
-| kind                | payload                                                                                     |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `request_start`     | `request_id: str`, `provider: str`, `endpoint: str`                                         |
-| `detection`         | `request_id: str`, `type: str`, `count: int`                                                |
-| `tokenize`          | `request_id: str`, `type: str`, `fake_preview: str` (앞 8자)                                |
-| `tokenize_reuse`    | `request_id: str`, `type: str`                                                              |
-| `request_sent`      | `request_id: str`, `body_size: int`                                                         |
-| `response_received` | `request_id: str`, `body_size: int`, `latency_ms: int`                                      |
-| `restore`           | `request_id: str`, `count: int`                                                             |
-| `restore_fail`      | `request_id: str`, `fake_token: str`                                                        |
-| `request_done`      | `request_id: str`, `total_ms: int`                                                          |
-| `text_pair`         | `request_id: str`, `direction: "outgoing"\|"incoming"`, `original: str`, `transformed: str` |
-| `error`             | `request_id: str \| None`, `message: str`, `module: str`                                    |
+| kind | payload |
+| --- | --- |
+| `request_start` | `request_id: str`, `provider: str`, `endpoint: str` |
+| `detection` | `request_id: str`, `type: str`, `count: int` |
+| `tokenize` | `request_id: str`, `type: str`, `fake_preview: str` (앞 8자) |
+| `tokenize_reuse` | `request_id: str`, `type: str` |
+| `request_sent` | `request_id: str`, `body_size: int` |
+| `response_received` | `request_id: str`, `body_size: int`, `latency_ms: int` |
+| `restore` | `request_id: str`, `count: int` |
+| `restore_fail` | `request_id: str`, `fake_token: str` |
+| `request_done` | `request_id: str`, `total_ms: int` |
+| `text_pair` | `request_id: str`, `direction: "outgoing"\|"incoming"`, `original: str`, `transformed: str` |
+| `cache_hit` | `request_id: str`, `hash: str` (앞 8자), `direction: "request"` |
+| `cache_miss` | `request_id: str`, `hash: str` (앞 8자), `direction: "request"` |
+| `server_tool_warning` | `request_id: str`, `severity: "critical"\|"warning"`, `tools: list[str]`, `types: list[str]`, `message: str` |
+| `error` | `request_id: str \| None`, `message: str`, `module: str` |
 
 **프라이버시**: 일반 이벤트의 `payload`에는 절대 평문 real 값을 넣지 않는다. 가짜만 노출 가능.
 
 **예외**: `text_pair` 이벤트는 TUI 좌우 분할 표시용으로 원본 평문을 담는다. 이 이벤트는 **로컬 프로세스 메모리 내에서만 유통**되며 디스크/네트워크로 절대 나가지 않는다. 데모 종료 시 메모리 wipe.
+
+---
+
+## 3.5. 멀티턴 캐시 (`turn_cache.py`)
+
+### 3.5-1. 책임
+
+1. claude code의 stateless API 특성상 매 요청에 들어오는 **이전 턴 메시지를 캐시**하여 재처리 회피
+2. SHA-256 hash 기반 키 → O(1) lookup
+3. LRU eviction으로 세션당 메모리 상한 (1000개)
+4. 원문은 저장하지 않고 **치환 결과만 보관** (보안)
+
+### 3.5-2. 인터페이스
+
+```python
+# agentguard/turn_cache.py
+def hash_text(text: str) -> str
+def get(session_id: str, text_hash: str) -> str | None
+def put(session_id: str, text_hash: str, transformed: str) -> None
+def stats(session_id: str) -> dict
+def clear(session_id: str) -> None
+```
+
+**계약**:
+- `get(sid, h)`: 캐시 hit 시 transformed 텍스트 반환, miss 시 None. side-effect로 LRU 순서 갱신.
+- `put(sid, h, t)`: 새 항목 저장. 세션의 항목 수가 `MAX_PER_SESSION` 초과 시 가장 오래된 것 자동 evict.
+- `hash_text(t)`: SHA-256 hexdigest. 모든 호출자가 같은 함수 사용 (해시 일관성 보장).
+- `stats(sid)`: TUI 표시용 통계.
+- 모든 함수는 동기. mitmproxy 핸들러가 sync이므로.
+- 멀티스레드 안전: `threading.Lock`으로 dict 보호.
+
+**저장하지 않는 것**:
+- 원본 텍스트 (보안 — 디스크에 닿지도 않지만, 메모리에서도 미보관)
+- 응답 캐시 (LLM 응답은 매번 unique → hit률 ~0%)
+
+### 3.5-3. 풀 구현
+
+```python
+# agentguard/turn_cache.py
+"""
+Multi-turn cache.
+
+claude code는 매 요청에 전체 대화 히스토리를 다시 보낸다 (Anthropic API stateless).
+이전 턴 메시지는 매번 동일하게 들어오므로 SHA-256 hash 기반 캐시로 즉시 식별·반환.
+
+- 5턴 시점: ~89% 적중률 (8/9 메시지 hit)
+- 10턴 시점: ~95% 적중률 (18/19 메시지 hit)
+
+설계 원칙:
+- 원문 미보관 (hash + transformed만)
+- LRU eviction (세션당 1000개)
+- thread-safe (mitmproxy의 멀티스레드 환경)
+- 요청 캐시만 (응답은 매번 unique)
+"""
+from __future__ import annotations
+import hashlib
+from collections import OrderedDict
+from threading import Lock
+from time import time
+
+
+# ── 상수 ────────────────────────────────────────────────
+MAX_PER_SESSION = 1000   # 세션당 최대 항목 수
+
+
+# ── 내부 상태 ──────────────────────────────────────────
+# 구조: session_id → OrderedDict[text_hash → entry]
+# OrderedDict의 가장 오래된 항목이 LRU로 evict 대상
+_cache: dict[str, OrderedDict[str, dict]] = {}
+_stats: dict[str, dict] = {}  # session_id → {"hits": int, "misses": int}
+_lock = Lock()
+
+
+# ── 공개 API ───────────────────────────────────────────
+def hash_text(text: str) -> str:
+    """SHA-256 hexdigest. 모든 caller가 이 함수만 사용해서 해시 일관성 보장."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def get(session_id: str, text_hash: str) -> str | None:
+    """캐시 hit이면 transformed 텍스트, miss면 None.
+
+    hit 시 LRU 순서 갱신 (가장 최근 사용 위치로 이동).
+    """
+    with _lock:
+        sess = _cache.get(session_id)
+        if sess is None:
+            _bump_miss(session_id)
+            return None
+        entry = sess.get(text_hash)
+        if entry is None:
+            _bump_miss(session_id)
+            return None
+        # LRU: 가장 최근 사용 위치로 이동
+        sess.move_to_end(text_hash)
+        _bump_hit(session_id)
+        return entry["transformed"]
+
+
+def put(session_id: str, text_hash: str, transformed: str) -> None:
+    """치환 결과 저장. 용량 초과 시 가장 오래된 항목 evict."""
+    with _lock:
+        sess = _cache.setdefault(session_id, OrderedDict())
+        sess[text_hash] = {
+            "transformed": transformed,
+            "created_at": int(time()),
+        }
+        sess.move_to_end(text_hash)
+        # LRU evict
+        while len(sess) > MAX_PER_SESSION:
+            sess.popitem(last=False)  # 가장 오래된 것 제거
+
+
+def stats(session_id: str) -> dict:
+    """TUI 표시용. {hits, misses, size, hit_rate}."""
+    with _lock:
+        s = _stats.get(session_id, {"hits": 0, "misses": 0})
+        size = len(_cache.get(session_id, {}))
+        total = s["hits"] + s["misses"]
+        rate = s["hits"] / total if total > 0 else 0.0
+        return {
+            "hits": s["hits"],
+            "misses": s["misses"],
+            "size": size,
+            "hit_rate": rate,
+        }
+
+
+def clear(session_id: str) -> None:
+    """세션 종료 시 wipe."""
+    with _lock:
+        _cache.pop(session_id, None)
+        _stats.pop(session_id, None)
+
+
+# ── 내부 ────────────────────────────────────────────
+def _bump_hit(session_id: str) -> None:
+    """_lock 안에서만 호출."""
+    s = _stats.setdefault(session_id, {"hits": 0, "misses": 0})
+    s["hits"] += 1
+
+
+def _bump_miss(session_id: str) -> None:
+    """_lock 안에서만 호출."""
+    s = _stats.setdefault(session_id, {"hits": 0, "misses": 0})
+    s["misses"] += 1
+```
+
+### 3.5-4. 사용 패턴 (Module A pipeline에서)
+
+```python
+from agentguard import turn_cache
+from agentguard.events import emit
+
+def process_request(flow, session_id):
+    # ... extract texts ...
+    for path, text in path_text_pairs:
+        h = turn_cache.hash_text(text)
+
+        # ★ 캐시 hit 체크
+        cached = turn_cache.get(session_id, h)
+        if cached is not None:
+            # 즉시 반환 — B/C 호출 없음
+            set_by_path(body, path, cached)
+            emit("cache_hit", request_id=request_id, hash=h[:8], direction="request")
+            continue
+
+        # ★ 캐시 miss — 정상 처리
+        emit("cache_miss", request_id=request_id, hash=h[:8], direction="request")
+        # ... detect_batch + tokenize_batch + masked 생성 ...
+
+        # ★ 캐시에 저장
+        turn_cache.put(session_id, h, masked)
+        set_by_path(body, path, masked)
+```
+
+### 3.5-5. 테스트
+
+`tests/test_turn_cache.py`:
+
+```python
+import pytest
+from agentguard import turn_cache
+
+
+@pytest.fixture(autouse=True)
+def clean_state():
+    """각 테스트 후 캐시 초기화."""
+    yield
+    turn_cache._cache.clear()
+    turn_cache._stats.clear()
+
+
+class TestBasic:
+    def test_miss_then_hit(self):
+        h = turn_cache.hash_text("hello")
+        assert turn_cache.get("s1", h) is None     # miss
+        turn_cache.put("s1", h, "transformed text")
+        assert turn_cache.get("s1", h) == "transformed text"  # hit
+
+    def test_hash_consistency(self):
+        # 같은 입력 → 같은 hash
+        assert turn_cache.hash_text("hello") == turn_cache.hash_text("hello")
+        # 다른 입력 → 다른 hash
+        assert turn_cache.hash_text("a") != turn_cache.hash_text("b")
+
+    def test_session_isolation(self):
+        h = turn_cache.hash_text("shared")
+        turn_cache.put("s1", h, "v1")
+        turn_cache.put("s2", h, "v2")
+        assert turn_cache.get("s1", h) == "v1"
+        assert turn_cache.get("s2", h) == "v2"
+
+    def test_clear_wipes_session(self):
+        h = turn_cache.hash_text("x")
+        turn_cache.put("s1", h, "v")
+        turn_cache.clear("s1")
+        assert turn_cache.get("s1", h) is None
+
+
+class TestStats:
+    def test_hit_miss_counts(self):
+        h = turn_cache.hash_text("x")
+        turn_cache.get("s1", h)  # miss
+        turn_cache.put("s1", h, "v")
+        turn_cache.get("s1", h)  # hit
+        turn_cache.get("s1", h)  # hit
+        s = turn_cache.stats("s1")
+        assert s["hits"] == 2
+        assert s["misses"] == 1
+        assert s["size"] == 1
+        assert s["hit_rate"] == pytest.approx(2/3)
+
+    def test_empty_stats(self):
+        s = turn_cache.stats("never_used")
+        assert s["hits"] == 0
+        assert s["misses"] == 0
+        assert s["hit_rate"] == 0.0
+
+
+class TestLRU:
+    def test_eviction_at_capacity(self, monkeypatch):
+        # MAX 작게 변경해서 빠른 테스트
+        monkeypatch.setattr(turn_cache, "MAX_PER_SESSION", 3)
+
+        for i in range(5):
+            h = turn_cache.hash_text(f"text_{i}")
+            turn_cache.put("s1", h, f"value_{i}")
+
+        # 0, 1은 evict됨 (가장 오래된 2개)
+        assert turn_cache.get("s1", turn_cache.hash_text("text_0")) is None
+        assert turn_cache.get("s1", turn_cache.hash_text("text_1")) is None
+        # 2, 3, 4는 살아있음
+        assert turn_cache.get("s1", turn_cache.hash_text("text_2")) == "value_2"
+        assert turn_cache.get("s1", turn_cache.hash_text("text_4")) == "value_4"
+
+    def test_get_refreshes_lru_order(self, monkeypatch):
+        monkeypatch.setattr(turn_cache, "MAX_PER_SESSION", 3)
+
+        for i in range(3):
+            turn_cache.put("s1", turn_cache.hash_text(f"t{i}"), f"v{i}")
+
+        # t0를 다시 읽어서 가장 최근으로 만듦
+        turn_cache.get("s1", turn_cache.hash_text("t0"))
+
+        # 새 항목 추가 → t1이 evict (t0보다 오래됐음)
+        turn_cache.put("s1", turn_cache.hash_text("t3"), "v3")
+
+        assert turn_cache.get("s1", turn_cache.hash_text("t0")) == "v0"  # 살아있음
+        assert turn_cache.get("s1", turn_cache.hash_text("t1")) is None  # evict됨
+
+
+class TestMultiTurnScenario:
+    """실제 멀티턴 시뮬레이션."""
+
+    def test_5_turn_hit_rate(self):
+        """5턴 대화에서 적중률 ~89% 검증.
+
+        시나리오:
+          1턴: msg1 처리 (miss)
+          2턴: msg1, msg2 (hit, miss)
+          3턴: msg1, msg2, msg3 (hit, hit, miss)
+          ...
+          5턴: msg1..msg5 (hit×4, miss×1)
+        """
+        for turn in range(1, 6):
+            for i in range(1, turn + 1):
+                h = turn_cache.hash_text(f"msg_{i}")
+                if turn_cache.get("s1", h) is None:
+                    turn_cache.put("s1", h, f"masked_{i}")
+
+        s = turn_cache.stats("s1")
+        # 총 호출 = 1+2+3+4+5 = 15
+        # miss = 5 (각 턴마다 1개 새 메시지)
+        # hit = 10
+        assert s["misses"] == 5
+        assert s["hits"] == 10
+        assert s["hit_rate"] == pytest.approx(10/15)
+```
+
+### 3.5-6. Phase별 산출물
+
+- **Phase 1 (~11:00)**: 풀 코드 완성. 위 테스트 통과. (단순 모듈이라 30분 안에 끝남)
+- **Phase 2 (~13:00)**: pipeline.py에 통합 — `cache_hit` / `cache_miss` 이벤트 emit 확인
+- **Phase 3 (~15:30)**: 5턴 시나리오에서 적중률 측정 → TUI에 표시
+- **Phase 4**: 시간 남으면 (a) 캐시 hit률 시각화, (b) 캐시 dump CLI (`agentguard cache dump`)
+
+---
+
+## 3.6. Server Tool 정책 (`policy.py`)
+
+### 3.6-1. 책임
+
+1. 시작 시 환경변수에서 type별 차등 분류 읽어서 **고정** (실행 중 변경 불가)
+2. 요청 본문의 `tools` 배열에서 **server tool** 식별
+3. 민감정보 탐지 결과와 server tool 등록을 동시 검사
+4. 위험 조합 발견 시 severity 결정 (critical / warning) → emit
+5. **차단/제거 안 함** — 경고만, 통과
+
+> **핵심 원칙 (ARCHITECTURE.md §3-8)**: server tool 경고는 **품질 경고**이지 보안 경고가 아니다. 마스킹이 이미 유출을 방지하므로 차단의 추가 보안 가치는 0. 차단의 단점(컨텍스트 오염)만 남으므로 경고만 emit.
+
+### 3.6-2. 모니터링 대상 server tool
+
+```python
+# 우리가 인지하고 경고하는 server tool들
+# (Anthropic 공식 문서 기준 — server tool 카테고리)
+WATCHED_SERVER_TOOLS = {
+    "web_search",       # web_search_20260209
+    "web_fetch",         # web_fetch_20260209
+    "code_execution",    # code_execution_20250825
+    "memory",            # memory_20250818
+    "tool_search",       # tool_search_*
+}
+
+# bash, text_editor, computer_use는 client tool — 사용자 머신에서 실행됨
+# tool_result로 결과가 다음 요청에 들어와 우리가 마스킹 → 추가 처리 불필요
+```
+
+### 3.6-3. 풀 구현
+
+```python
+# agentguard/policy.py
+"""
+Server tool 정책. 시작 시 환경변수로 분류 고정 → 실행 중 변경 불가.
+
+핵심 원칙:
+- 마스킹이 이미 유출을 방지하므로 차단/제거하지 않음
+- 경고만 emit (품질 경고 — 보안 경고 아님)
+- type별 차등 severity (critical/warning)
+- 분류는 시작 시 1회 결정, 세션 일관성 보장
+"""
+from __future__ import annotations
+import os
+
+from agentguard.events import emit
+
+
+# ── 모니터링 대상 server tool ────────────────────────────
+# tool name (선언된 이름) 또는 type prefix로 매칭
+WATCHED_SERVER_TOOLS = {
+    "web_search", "web_fetch", "code_execution",
+    "memory", "tool_search",
+}
+
+
+# ── 시작 시 1회 결정, 이후 변경 불가 ──────────────────────
+def _parse_env_types(env_var: str, default: str) -> frozenset[str]:
+    """환경변수에서 type 리스트 파싱. 빈 값은 빈 set."""
+    raw = os.environ.get(env_var, default)
+    if not raw.strip():
+        return frozenset()
+    return frozenset(t.strip() for t in raw.split(",") if t.strip())
+
+
+# 시크릿류 — 가짜 치환 시 server tool이 실패하거나 결과가 무용지물
+_DEFAULT_HARD = (
+    "AWS_ACCESS_KEY,AWS_SECRET_KEY,OPENAI_KEY,ANTHROPIC_KEY,"
+    "GOOGLE_API_KEY,GITHUB_TOKEN,KR_RRN,KR_BRN,PRIVATE_KEY,"
+    "GENERIC_API_KEY,CREDIT_CARD,KR_KAKAO_KEY,KR_NAVER_KEY"
+)
+HARD_TYPES: frozenset[str] = _parse_env_types(
+    "AGENTGUARD_HARD_TYPES", _DEFAULT_HARD
+)
+
+# PII — 가짜 치환되어도 server tool이 어느 정도 작동
+_DEFAULT_WARN = "KR_NAME,KR_PHONE,EMAIL,IP_ADDRESS,URL"
+WARN_TYPES: frozenset[str] = _parse_env_types(
+    "AGENTGUARD_WARN_TYPES", _DEFAULT_WARN
+)
+
+
+# ── 공개 API ───────────────────────────────────────────
+def find_server_tools(body: dict) -> list[str]:
+    """요청 body의 tools 배열에서 monitored server tool 이름 반환.
+
+    Anthropic의 tool 선언 형식:
+        {"type": "web_search_20260209", "name": "web_search"}
+
+    name을 우선, 없으면 type의 prefix를 매칭.
+    """
+    out: list[str] = []
+    for tool in body.get("tools", []):
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name", "")
+        type_str = tool.get("type", "")
+        # name 직접 매칭
+        if name in WATCHED_SERVER_TOOLS:
+            out.append(name)
+            continue
+        # type prefix 매칭 (e.g., "web_search_20260209" → "web_search")
+        for watched in WATCHED_SERVER_TOOLS:
+            if type_str.startswith(watched):
+                out.append(watched)
+                break
+    return out
+
+
+def check_and_warn(
+    body: dict,
+    detected_types: set[str],
+    request_id: str,
+) -> None:
+    """server tool + 민감정보 동시 검출 시 경고 emit. 차단 안 함.
+
+    호출자: pipeline.py의 process_request 안에서, detect_batch 결과 처리 후.
+    """
+    if not detected_types:
+        return  # 민감정보 없음 → 경고 불필요
+    server_tools = find_server_tools(body)
+    if not server_tools:
+        return  # server tool 없음 → 경고 불필요
+
+    # severity 결정
+    if detected_types & HARD_TYPES:
+        severity = "critical"
+        message = (
+            f"시크릿류({', '.join(sorted(detected_types & HARD_TYPES))})가 "
+            f"server tool({', '.join(server_tools)})과 함께 사용됩니다. "
+            f"마스킹된 가짜 데이터로 도구가 실행되어 결과가 부정확할 수 있습니다."
+        )
+    else:
+        severity = "warning"
+        message = (
+            f"PII({', '.join(sorted(detected_types & WARN_TYPES))})가 "
+            f"server tool({', '.join(server_tools)})과 함께 사용됩니다. "
+            f"답변 정확도 검증 권장."
+        )
+
+    emit(
+        "server_tool_warning",
+        request_id=request_id,
+        severity=severity,
+        tools=server_tools,
+        types=sorted(detected_types),
+        message=message,
+    )
+
+
+def get_classification_summary() -> dict:
+    """TUI 시작 시 표시용. 현재 분류 정책 반환."""
+    return {
+        "hard_types": sorted(HARD_TYPES),
+        "warn_types": sorted(WARN_TYPES),
+        "watched_server_tools": sorted(WATCHED_SERVER_TOOLS),
+    }
+```
+
+### 3.6-4. pipeline.py에서 호출 (4-4 참고)
+
+```python
+from agentguard import policy
+
+# ... process_request 안 ...
+
+# 모든 miss 텍스트의 detection에서 unique type 추출
+detected_types: set[str] = set()
+for h in miss_hashes:
+    for d in detect_result["results"][h]["detections"]:
+        detected_types.add(d["type"])
+
+# (또한 캐시 hit인 텍스트들도 이미 마스킹된 것이므로 detected_types 누락됨 —
+#  하지만 server tool 경고 목적상 "이번 요청에서 새로 탐지된" 민감정보를
+#  기준으로 해도 충분. 현재 턴 1개 메시지만 새로 처리되므로 그게 핵심)
+
+# server tool 정책 검사 (차단 X, 경고만)
+policy.check_and_warn(body, detected_types, request_id)
+
+# 정상 흐름 계속 — 차단/제거 없음
+```
+
+### 3.6-5. 환경변수 사용 예시
+
+```bash
+# 기본값 그대로
+agentguard run -- claude code
+
+# 회사 정책: 이름도 critical로 분류
+AGENTGUARD_HARD_TYPES="AWS_ACCESS_KEY,KR_RRN,KR_NAME,..." \
+  agentguard run -- claude code
+
+# 모든 type을 critical로
+AGENTGUARD_HARD_TYPES="ALL" \  # ※ MVP는 미지원, v2 기능
+  agentguard run -- claude code
+
+# 경고 자체 비활성화
+AGENTGUARD_HARD_TYPES="" AGENTGUARD_WARN_TYPES="" \
+  agentguard run -- claude code
+```
+
+### 3.6-6. 테스트
+
+`tests/test_policy.py`:
+
+```python
+import pytest
+from unittest.mock import patch
+
+from agentguard import policy
+
+
+# ── find_server_tools ────────────────────────────────
+class TestFindServerTools:
+    def test_empty_tools(self):
+        assert policy.find_server_tools({"tools": []}) == []
+
+    def test_no_tools_key(self):
+        assert policy.find_server_tools({}) == []
+
+    def test_name_match(self):
+        body = {"tools": [{"name": "web_search", "type": "web_search_20260209"}]}
+        assert policy.find_server_tools(body) == ["web_search"]
+
+    def test_type_prefix_match(self):
+        body = {"tools": [{"type": "code_execution_20250825", "name": "code_exec_v2"}]}
+        # name 매칭 실패 → type prefix로 fallback
+        assert policy.find_server_tools(body) == ["code_execution"]
+
+    def test_client_tool_ignored(self):
+        # bash, text_editor는 client tool — 무시
+        body = {"tools": [
+            {"type": "bash_20250124", "name": "bash"},
+            {"type": "text_editor_20250728", "name": "text_editor"},
+        ]}
+        assert policy.find_server_tools(body) == []
+
+    def test_mixed_tools(self):
+        body = {"tools": [
+            {"type": "bash_20250124", "name": "bash"},
+            {"type": "web_search_20260209", "name": "web_search"},
+            {"type": "custom_tool", "name": "my_tool"},
+        ]}
+        assert policy.find_server_tools(body) == ["web_search"]
+
+    def test_malformed_tool_ignored(self):
+        body = {"tools": ["not a dict", None, {"type": "web_search_20260209"}]}
+        assert "web_search" in policy.find_server_tools(body)
+
+
+# ── check_and_warn ───────────────────────────────────
+class TestCheckAndWarn:
+    def test_no_detection_no_warning(self, capsys):
+        events = []
+        with patch("agentguard.policy.emit", side_effect=events.append):
+            policy.check_and_warn(
+                {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
+                set(),  # 민감정보 없음
+                "req_001",
+            )
+        assert events == []
+
+    def test_no_server_tool_no_warning(self):
+        events = []
+        with patch("agentguard.policy.emit",
+                   side_effect=lambda kind, **kw: events.append((kind, kw))):
+            policy.check_and_warn(
+                {"tools": []},  # server tool 없음
+                {"AWS_ACCESS_KEY"},
+                "req_001",
+            )
+        assert events == []
+
+    def test_critical_severity_for_secret(self):
+        events = []
+        with patch("agentguard.policy.emit",
+                   side_effect=lambda kind, **kw: events.append((kind, kw))):
+            policy.check_and_warn(
+                {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
+                {"AWS_ACCESS_KEY"},
+                "req_001",
+            )
+        assert len(events) == 1
+        kind, payload = events[0]
+        assert kind == "server_tool_warning"
+        assert payload["severity"] == "critical"
+        assert "web_search" in payload["tools"]
+        assert "AWS_ACCESS_KEY" in payload["types"]
+
+    def test_warning_severity_for_pii(self):
+        events = []
+        with patch("agentguard.policy.emit",
+                   side_effect=lambda kind, **kw: events.append((kind, kw))):
+            policy.check_and_warn(
+                {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
+                {"KR_NAME", "KR_PHONE"},
+                "req_001",
+            )
+        assert len(events) == 1
+        _, payload = events[0]
+        assert payload["severity"] == "warning"
+
+    def test_critical_wins_when_mixed(self):
+        """시크릿 + PII 동시 → critical."""
+        events = []
+        with patch("agentguard.policy.emit",
+                   side_effect=lambda kind, **kw: events.append((kind, kw))):
+            policy.check_and_warn(
+                {"tools": [{"type": "code_execution_20250825",
+                            "name": "code_execution"}]},
+                {"AWS_ACCESS_KEY", "KR_NAME"},
+                "req_001",
+            )
+        _, payload = events[0]
+        assert payload["severity"] == "critical"
+
+
+# ── 환경변수 처리 ─────────────────────────────────────
+class TestEnvParse:
+    def test_default_hard_types_includes_aws(self):
+        assert "AWS_ACCESS_KEY" in policy.HARD_TYPES
+
+    def test_default_warn_types_includes_kr_name(self):
+        assert "KR_NAME" in policy.WARN_TYPES
+
+    def test_get_classification_summary(self):
+        summary = policy.get_classification_summary()
+        assert "hard_types" in summary
+        assert "warn_types" in summary
+        assert "watched_server_tools" in summary
+```
+
+### 3.6-7. Phase별 산출물
+
+- **Phase 1 (~11:00)**: `policy.py` 풀 코드 완성. `find_server_tools`, `check_and_warn` 둘 다 동작. 테스트 통과. (단순 모듈, 30분 안에 끝남)
+- **Phase 2 (~13:00)**: pipeline.py 통합 — claude code 요청에서 web_search/code_execution 등록 시 경고 emit 확인
+- **Phase 3 (~15:30)**: TUI에 severity별 색상 (빨강/노랑) 표시 + 시나리오 데모
+- **Phase 4**: 시간 남으면 환경변수 커스터마이즈 시연 데모 추가
 
 ---
 
@@ -307,13 +962,12 @@ addons = [ProxyCore()]
 ```
 
 **실행**:
-
 ```bash
 AGENTGUARD_SESSION_ID=$(uuidgen | head -c8) \
     mitmdump -s agentguard/module_a/addon.py --listen-port 8080
 ```
 
-### 4-4. pipeline.py — 요청/응답 흐름
+### 4-4. pipeline.py — 요청/응답 흐름 (캐시 + batch 통합)
 
 ```python
 # agentguard/module_a/pipeline.py
@@ -321,26 +975,27 @@ AGENTGUARD_SESSION_ID=$(uuidgen | head -c8) \
 요청/응답 흐름 조율. mitmproxy hook이 호출.
 
 요청 흐름:
-  1. API 식별 (api_parser.identify_api)
-  2. JSON 파싱
-  3. body["stream"] = False 강제 (방식 D 핵심)
-  4. 텍스트 추출 (api_parser.extract_request_texts)
-  5. 각 텍스트마다:
-     - detection.detect() 호출 (B)
-     - 뒤에서부터 치환:
-       - tokenizer.tokenize() 호출 (C)
-       - A가 직접 문자열 치환
-     - api_parser.set_by_path()로 JSON 재조립
-  6. JSON → bytes → flow.request.content 갱신
+  1. API 식별, JSON 파싱, stream:false 강제
+  2. 텍스트 추출 (api_parser.extract_request_texts)
+  3. 각 텍스트의 hash 계산 → turn_cache 조회
+     - HIT  → 캐시된 transformed 그대로 사용 (B/C 호출 없음)
+     - MISS → batch 처리 흐름으로
+  4. MISS 텍스트들만 모아서:
+     - detection.detect_batch(miss_texts, sid) — 한 번에 탐지
+     - 모든 detection의 (value, type) 추출 → tokenizer.tokenize_batch — 한 번에 가짜 생성
+     - 각 텍스트마다 뒤에서부터 슬라이싱 → masked
+     - turn_cache.put 저장
+  5. 모든 텍스트의 masked를 set_by_path로 JSON에 주입
+  6. JSON → bytes → flow.request.content
 
 응답 흐름:
-  1. API 식별
-  2. JSON 파싱
-  3. 텍스트 추출 (api_parser.extract_response_texts)
-  4. 각 텍스트마다:
-     - tokenizer.restore() 호출 (C가 치환까지 다 함)
-     - api_parser.set_by_path()로 JSON 재조립
-  5. JSON → bytes → flow.response.content 갱신
+  1. JSON 파싱 (stream=false라 일반 JSON)
+  2. 텍스트 추출 (api_parser.extract_response_texts)
+  3. 모든 텍스트에서 fake 토큰 후보 수집:
+     - tokenizer.restore_batch(all_fakes_in_session, sid) — DB의 모든 fake를 한 번에
+     - 또는 텍스트별로 fake 토큰 substring 매칭 후 모아서 batch lookup
+  4. 각 텍스트마다 fake → real 치환 (길이 내림차순 + 퍼지 매칭)
+  5. JSON → bytes → flow.response.content
 """
 from __future__ import annotations
 import json
@@ -348,7 +1003,7 @@ import time
 import uuid
 from mitmproxy import http
 
-from agentguard import detection, tokenizer
+from agentguard import detection, policy, tokenizer, turn_cache
 from agentguard.events import emit
 from agentguard.module_a.api_parser import (
     identify_api,
@@ -374,9 +1029,7 @@ def process_request(flow: http.HTTPFlow, session_id: str) -> None:
     _started_at[request_id] = time.time()
 
     emit("request_start",
-         request_id=request_id,
-         provider=api,
-         endpoint=flow.request.path)
+         request_id=request_id, provider=api, endpoint=flow.request.path)
 
     # 3. JSON 파싱
     try:
@@ -384,49 +1037,108 @@ def process_request(flow: http.HTTPFlow, session_id: str) -> None:
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         emit("error", request_id=request_id,
              module="module_a.pipeline", message=f"JSON parse: {e}")
-        return  # 변조 없이 통과
+        return
 
     # 4. ★ stream: false 강제 (방식 D)
     if body.get("stream"):
         body["stream"] = False
 
-    # 5. 텍스트 추출
-    texts = extract_request_texts(body, api)
+    # 5. 텍스트 추출 — messages 전체 히스토리 + system + tool_result + tool_use
+    path_text_pairs = extract_request_texts(body, api)
+    if not path_text_pairs:
+        flow.request.content = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        return
 
-    # 6. 각 텍스트마다 탐지 + 치환
-    for path, original in texts:
-        detections = detection.detect(original)
-        if not detections:
-            continue
+    # 6. 캐시 조회 — HIT / MISS 분류
+    # path_to_masked: 모든 텍스트의 최종 결과 저장 (HIT는 캐시 값, MISS는 나중에 채움)
+    path_to_masked: dict[int, str] = {}
+    miss_indices: list[int] = []
+    miss_texts: list[str] = []
+    miss_hashes: list[str] = []
 
-        # 이벤트: 어떤 타입이 몇 개 탐지됐는지 (TUI 통계용)
-        type_summary = ",".join(sorted({d["type"] for d in detections}))
-        emit("detection",
-             request_id=request_id,
-             type=type_summary,
-             count=len(detections))
+    for i, (path, text) in enumerate(path_text_pairs):
+        h = turn_cache.hash_text(text)
+        cached = turn_cache.get(session_id, h)
+        if cached is not None:
+            path_to_masked[i] = cached
+            emit("cache_hit",
+                 request_id=request_id, hash=h[:8], direction="request")
+        else:
+            miss_indices.append(i)
+            miss_texts.append(text)
+            miss_hashes.append(h)
+            emit("cache_miss",
+                 request_id=request_id, hash=h[:8], direction="request")
 
-        # ★ 뒤에서부터 치환해야 인덱스가 안 깨짐
-        masked = original
-        for d in sorted(detections, key=lambda x: x["start"], reverse=True):
-            fake = tokenizer.tokenize(d["value"], d["type"], session_id)
-            emit("tokenize",
-                 request_id=request_id,
-                 type=d["type"],
-                 fake_preview=fake[:8])
-            masked = masked[:d["start"]] + fake + masked[d["end"]:]
+    # 7. MISS만 batch 처리
+    if miss_texts:
+        # 7-1. B에 batch 탐지 요청
+        detect_result = detection.detect_batch(miss_texts, session_id)
+        # detect_result["results"][hash]["detections"] = [...]
 
-        # JSON 재조립
-        set_by_path(body, path, masked)
+        # 7-2. 모든 detection에서 unique (value, type_) 추출
+        seen: set[tuple[str, str]] = set()
+        items: list[dict] = []
+        detected_types: set[str] = set()  # ★ policy 검사용
+        for h in miss_hashes:
+            for d in detect_result["results"][h]["detections"]:
+                key = (d["value"], d["type"])
+                if key not in seen:
+                    seen.add(key)
+                    items.append({"value": d["value"], "type_": d["type"]})
+                detected_types.add(d["type"])
 
-        # TUI 좌우 분할용 (원본 / 변조본 페어)
-        emit("text_pair",
-             request_id=request_id,
-             direction="outgoing",
-             original=original,
-             transformed=masked)
+        # 7-2.5. ★ Server tool 정책 검사 (차단 X, 경고만)
+        # 마스킹은 항상 동작하므로 유출 위험 없음 — 품질 경고일 뿐
+        policy.check_and_warn(body, detected_types, request_id)
 
-    # 7. bytes로 변환 후 flow에 돌려주기
+        # 7-3. C에 batch 가짜 생성 요청 (한 번에)
+        if items:
+            tok_result = tokenizer.tokenize_batch(items, session_id)
+            real_to_fake: dict[tuple[str, str], str] = {
+                (r["value"], r["type_"]): r["fake"] for r in tok_result
+            }
+        else:
+            real_to_fake = {}
+
+        # 7-4. 각 MISS 텍스트마다 위치 기반 치환
+        for idx, text, h in zip(miss_indices, miss_texts, miss_hashes):
+            detections = detect_result["results"][h]["detections"]
+
+            if not detections:
+                # 탐지 0개 — 원본 그대로 캐시 (다음 턴에 즉시 hit)
+                path_to_masked[idx] = text
+                turn_cache.put(session_id, h, text)
+                continue
+
+            # 이벤트: 탐지 통계
+            type_summary = ",".join(sorted({d["type"] for d in detections}))
+            emit("detection",
+                 request_id=request_id, type=type_summary, count=len(detections))
+
+            # 뒤에서부터 슬라이싱 (인덱스 보존)
+            masked = text
+            for d in sorted(detections, key=lambda x: x["start"], reverse=True):
+                fake = real_to_fake.get((d["value"], d["type"]))
+                if fake is None:
+                    continue
+                masked = masked[:d["start"]] + fake + masked[d["end"]:]
+                emit("tokenize",
+                     request_id=request_id,
+                     type=d["type"], fake_preview=fake[:8])
+
+            path_to_masked[idx] = masked
+            turn_cache.put(session_id, h, masked)
+
+            emit("text_pair",
+                 request_id=request_id, direction="outgoing",
+                 original=text, transformed=masked)
+
+    # 8. JSON에 모든 결과 주입
+    for i, (path, _) in enumerate(path_text_pairs):
+        set_by_path(body, path, path_to_masked[i])
+
+    # 9. bytes로 변환
     new_content = json.dumps(body, ensure_ascii=False).encode("utf-8")
     flow.request.content = new_content
     emit("request_sent", request_id=request_id, body_size=len(new_content))
@@ -443,9 +1155,7 @@ def process_response(flow: http.HTTPFlow, session_id: str) -> None:
 
     body_size = len(flow.response.content)
     emit("response_received",
-         request_id=request_id,
-         body_size=body_size,
-         latency_ms=latency_ms)
+         request_id=request_id, body_size=body_size, latency_ms=latency_ms)
 
     # 1. JSON 파싱 (stream=false 강제했으므로 일반 JSON 응답)
     try:
@@ -457,24 +1167,81 @@ def process_response(flow: http.HTTPFlow, session_id: str) -> None:
         return
 
     # 2. 응답 텍스트 추출
-    texts = extract_response_texts(body, api)
+    path_text_pairs = extract_response_texts(body, api)
+    if not path_text_pairs:
+        emit("request_done", request_id=request_id, total_ms=latency_ms)
+        return
 
-    # 3. 복원 (C가 치환까지 다 함)
+    # 3. 모든 텍스트에서 등장하는 fake 토큰 후보 수집
+    # 단순화: 응답은 캐시 안 함 (LLM 응답은 매번 unique)
+    # → 매 응답마다 텍스트 통째로 처리
     restored_total = 0
-    for path, fake_text in texts:
-        real_text = tokenizer.restore(fake_text, session_id)
+    for path, fake_text in path_text_pairs:
+        real_text = _restore_text(fake_text, session_id, request_id)
         if real_text != fake_text:
             restored_total += 1
         set_by_path(body, path, real_text)
+
+        emit("text_pair",
+             request_id=request_id, direction="incoming",
+             original=fake_text, transformed=real_text)
 
     if restored_total:
         emit("restore", request_id=request_id, count=restored_total)
 
     # 4. bytes로 변환
     flow.response.content = json.dumps(body, ensure_ascii=False).encode("utf-8")
-
     emit("request_done", request_id=request_id, total_ms=latency_ms)
+
+
+def _restore_text(text: str, session_id: str, request_id: str) -> str:
+    """응답 텍스트에서 fake → real 복원.
+
+    전략:
+      1. 세션의 모든 매핑을 한 번에 가져옴 (tokenizer.restore_all_in_session)
+      2. fake 길이 내림차순으로 정확 매칭 → str.replace
+      3. 매칭 실패한 fake는 퍼지 매칭 (공백/대시 변형 허용)
+    """
+    import re
+
+    rows = tokenizer.restore_all_in_session(session_id)
+    if not rows:
+        return text
+
+    out = text
+    for row in sorted(rows, key=lambda r: -len(r["fake"])):
+        fake = row["fake"]
+        real = row["real"]
+
+        # 정확 매칭
+        if fake in out:
+            out = out.replace(fake, real)
+            continue
+
+        # 짧은 fake는 퍼지 매칭 안 함 (false positive 위험)
+        if len(fake) < 6:
+            continue
+
+        # 퍼지 매칭 (공백/대시 변형 허용)
+        flexible = "[\\s-]*".join(re.escape(c) for c in fake)
+        pattern = re.compile(flexible, re.IGNORECASE)
+        new_out, n = pattern.subn(lambda _: real, out)
+        if n > 0:
+            out = new_out
+        else:
+            emit("restore_fail",
+                 request_id=request_id, fake_token=fake[:12])
+
+    return out
 ```
+
+> **응답 처리 단순화 노트**:
+> - 응답은 캐시 안 함 — LLM이 매번 새 응답 생성하므로 hit률 ~0%
+> - `_restore_text`는 **세션의 모든 fake를 한 번에 가져와서 길이 내림차순으로 replace** — v1과 동일한 단순한 전략
+> - tokenizer에 `restore_all_in_session(session_id)` 헬퍼를 추가하면 더 깔끔하지만 MVP는 fallback도 OK
+> - 응답에 등장할 fake가 적은 경우(보통 1~3개)는 이 단순 접근이 충분히 빠름
+
+
 
 ### 4-5. api_parser.py — Anthropic JSON 처리
 
@@ -522,13 +1289,21 @@ def identify_api(request: http.Request) -> str | None:
 
 
 def extract_request_texts(body: dict, api: str) -> list[tuple[JsonPath, str]]:
-    """요청 본문에서 사용자가 입력한 텍스트 필드 추출.
+    """요청 본문에서 사용자가 입력하거나 도구 결과로 들어간 텍스트 필드 추출.
+
+    Anthropic API는 stateless이므로 매 요청에 messages 배열 전체가 옴.
+    이전 turn의 user/assistant 메시지도 모두 처리한다.
 
     추출 대상 (Anthropic /v1/messages):
     - body["system"] (str | list[{"type": "text", "text": str}])
-    - body["messages"][i]["content"] (str | list[{"type": "text", "text": str}])
+    - body["messages"][i]["content"]
+        - str
+        - list[block]
+          - {"type": "text", "text": str}                       # 일반 텍스트
+          - {"type": "tool_result", "content": str | list[blk]} # ★ 핵심: .env 등 파일 읽은 결과
+          - {"type": "tool_use", "input": {key: str_value, ...}}# ★ 도구 인자
 
-    제외: tools.description, tool_use.input, image content
+    제외: image content (v2 OCR 필요)
     """
     if api == PROVIDER_ANTHROPIC:
         return _extract_anthropic_request(body)
@@ -540,7 +1315,9 @@ def extract_response_texts(body: dict, api: str) -> list[tuple[JsonPath, str]]:
     """응답 본문에서 텍스트 필드 추출.
 
     Anthropic 응답 구조 (stream=false):
-        body["content"][i]["text"]  for i where type == "text"
+        body["content"][i]
+          - {"type": "text", "text": str}                # 일반 응답
+          - {"type": "tool_use", "input": {key: str, ...}} # 도구 호출 인자
     """
     if api == PROVIDER_ANTHROPIC:
         return _extract_anthropic_response(body)
@@ -560,7 +1337,7 @@ def set_by_path(body: dict, path: JsonPath, value: str) -> None:
 def _extract_anthropic_request(body: dict) -> list[tuple[JsonPath, str]]:
     out: list[tuple[JsonPath, str]] = []
 
-    # system field
+    # system field (string 또는 list of text blocks)
     sys_field = body.get("system")
     if isinstance(sys_field, str):
         out.append((["system"], sys_field))
@@ -569,26 +1346,86 @@ def _extract_anthropic_request(body: dict) -> list[tuple[JsonPath, str]]:
             if isinstance(blk, dict) and blk.get("type") == "text":
                 out.append((["system", i, "text"], blk.get("text", "")))
 
-    # messages
+    # messages — 전체 히스토리 (user + assistant 모두)
     for mi, msg in enumerate(body.get("messages", [])):
         content = msg.get("content")
+
+        # 단순 케이스: content가 string
         if isinstance(content, str):
             out.append((["messages", mi, "content"], content))
-        elif isinstance(content, list):
-            for ci, blk in enumerate(content):
-                if isinstance(blk, dict) and blk.get("type") == "text":
+            continue
+
+        # 복잡한 케이스: content가 list of blocks
+        if not isinstance(content, list):
+            continue
+
+        for ci, blk in enumerate(content):
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+
+            # 일반 텍스트 블록
+            if btype == "text":
+                out.append(
+                    (["messages", mi, "content", ci, "text"],
+                     blk.get("text", ""))
+                )
+
+            # ★ tool_result — claude code가 도구 실행 결과를 다시 LLM에 보낼 때
+            # 예: .env 파일 읽기 결과, bash 실행 결과 등 (시크릿 노출 핵심 통로)
+            elif btype == "tool_result":
+                tr_content = blk.get("content")
+                if isinstance(tr_content, str):
                     out.append(
-                        (["messages", mi, "content", ci, "text"],
-                         blk.get("text", ""))
+                        (["messages", mi, "content", ci, "content"],
+                         tr_content)
                     )
+                elif isinstance(tr_content, list):
+                    for ti, tblk in enumerate(tr_content):
+                        if isinstance(tblk, dict) and tblk.get("type") == "text":
+                            out.append(
+                                (["messages", mi, "content", ci,
+                                  "content", ti, "text"],
+                                 tblk.get("text", ""))
+                            )
+
+            # ★ tool_use — claude code가 직전 응답에서 도구 호출했던 인자
+            # (이전 턴 assistant 메시지에 포함되어 다음 요청에 전달됨)
+            elif btype == "tool_use":
+                tu_input = blk.get("input")
+                if isinstance(tu_input, dict):
+                    for k, v in tu_input.items():
+                        if isinstance(v, str):
+                            out.append(
+                                (["messages", mi, "content", ci, "input", k],
+                                 v)
+                            )
+            # type == "image"는 의도적 제외 (MVP)
+
     return out
 
 
 def _extract_anthropic_response(body: dict) -> list[tuple[JsonPath, str]]:
+    """Anthropic 응답 본문에서 text + tool_use.input 추출."""
     out: list[tuple[JsonPath, str]] = []
     for i, blk in enumerate(body.get("content", [])):
-        if isinstance(blk, dict) and blk.get("type") == "text":
+        if not isinstance(blk, dict):
+            continue
+        btype = blk.get("type")
+
+        # 일반 응답 텍스트
+        if btype == "text":
             out.append((["content", i, "text"], blk.get("text", "")))
+
+        # ★ 응답에 tool_use가 포함된 경우 (다음 턴에 도구 실행을 요청)
+        # 예: claude가 "Read 파일을 읽어주세요" 하면서 input.file_path에 경로 전달
+        elif btype == "tool_use":
+            tu_input = blk.get("input")
+            if isinstance(tu_input, dict):
+                for k, v in tu_input.items():
+                    if isinstance(v, str):
+                        out.append((["content", i, "input", k], v))
+
     return out
 ```
 
@@ -597,7 +1434,6 @@ def _extract_anthropic_response(body: dict) -> list[tuple[JsonPath, str]]:
 **왜 이게 핵심인가**:
 
 기존 Anthropic API 호출은 SSE(Server-Sent Events) 스트리밍이 기본. 응답이 토큰 단위로 청크로 와서 fake 토큰이 청크 경계에 걸쳐 쪼개짐:
-
 ```
 청크1: "...키는 AKIAF"
 청크2: "AKE12345ABC"
@@ -605,13 +1441,11 @@ def _extract_anthropic_response(body: dict) -> list[tuple[JsonPath, str]]:
 ```
 
 `stream: false` 강제하면:
-
 - 응답이 일반 JSON `{"content": [{"type": "text", "text": "..."}]}` 한 번에 도착
 - mitmproxy의 `flow.response.content`에 완전한 본문이 채워진 상태로 `response()` hook 호출
 - SSE 파서/재직렬화 코드 200줄+ 절약
 
 **한 줄 변경**:
-
 ```python
 if body.get("stream"):
     body["stream"] = False
@@ -630,7 +1464,6 @@ HTTPS_PROXY=http://localhost:8080 claude code "hello"
 ```
 
 **확인 사항**:
-
 - mitmproxy 콘솔에 요청 잡힘 → ✅
 - `stream: true`로 보낸 요청을 mitmproxy에서 `stream: false`로 변조해도 claude code가 정상 출력 → ✅
 - 출력에 텍스트가 한 번에 도착(타이핑 효과 X) → 정상
@@ -639,16 +1472,16 @@ HTTPS_PROXY=http://localhost:8080 claude code "hello"
 
 ### 4-8. 입출력 계약 (요약)
 
-| 호출                                           | 입력                  | 출력                     | 부작용                    |
-| ---------------------------------------------- | --------------------- | ------------------------ | ------------------------- |
-| `ProxyCore.request(flow)`                      | `flow.request` (raw)  | (반환 없음)              | flow 변조, emit           |
-| `ProxyCore.response(flow)`                     | `flow.response` (raw) | (반환 없음)              | flow 변조, emit           |
-| `pipeline.process_request(flow, sid)`          | `flow, str`           | (반환 없음)              | flow 변조, emit, B/C 호출 |
-| `pipeline.process_response(flow, sid)`         | `flow, str`           | (반환 없음)              | flow 변조, emit, C 호출   |
-| `api_parser.identify_api(request)`             | `http.Request`        | `str \| None`            | 없음                      |
-| `api_parser.extract_request_texts(body, api)`  | `dict, str`           | `list[tuple[path, str]]` | 없음                      |
-| `api_parser.extract_response_texts(body, api)` | `dict, str`           | `list[tuple[path, str]]` | 없음                      |
-| `api_parser.set_by_path(body, path, value)`    | `dict, list, str`     | `None` (in-place)        | body 변경                 |
+| 호출 | 입력 | 출력 | 부작용 |
+| --- | --- | --- | --- |
+| `ProxyCore.request(flow)` | `flow.request` (raw) | (반환 없음) | flow 변조, emit |
+| `ProxyCore.response(flow)` | `flow.response` (raw) | (반환 없음) | flow 변조, emit |
+| `pipeline.process_request(flow, sid)` | `flow, str` | (반환 없음) | flow 변조, emit, B/C 호출 |
+| `pipeline.process_response(flow, sid)` | `flow, str` | (반환 없음) | flow 변조, emit, C 호출 |
+| `api_parser.identify_api(request)` | `http.Request` | `str \| None` | 없음 |
+| `api_parser.extract_request_texts(body, api)` | `dict, str` | `list[tuple[path, str]]` | 없음 |
+| `api_parser.extract_response_texts(body, api)` | `dict, str` | `list[tuple[path, str]]` | 없음 |
+| `api_parser.set_by_path(body, path, value)` | `dict, list, str` | `None` (in-place) | body 변경 |
 
 ### 4-9. 에러 처리 정책
 
@@ -803,19 +1636,120 @@ class TestExtractAnthropicRequest:
         assert (["system", 0, "text"], "rule 1") in texts
 
 
+class TestExtractAnthropicRequestToolBlocks:
+    """tool_result, tool_use 블록 처리 — claude code의 핵심 사용 패턴."""
+
+    def test_tool_result_string_content(self):
+        """claude code가 .env 파일을 읽은 결과를 다음 요청에 다시 보낼 때."""
+        body = {"messages": [{
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "x",
+                 "content": "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nFOO=bar"},
+            ],
+        }]}
+        texts = extract_request_texts(body, PROVIDER_ANTHROPIC)
+        assert (
+            ["messages", 0, "content", 0, "content"],
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nFOO=bar",
+        ) in texts
+
+    def test_tool_result_list_content(self):
+        """tool_result.content가 list of text blocks 형태인 경우."""
+        body = {"messages": [{
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "x", "content": [
+                    {"type": "text", "text": "first chunk"},
+                    {"type": "text", "text": "second chunk"},
+                ]},
+            ],
+        }]}
+        texts = extract_request_texts(body, PROVIDER_ANTHROPIC)
+        assert (
+            ["messages", 0, "content", 0, "content", 0, "text"],
+            "first chunk",
+        ) in texts
+        assert (
+            ["messages", 0, "content", 0, "content", 1, "text"],
+            "second chunk",
+        ) in texts
+
+    def test_tool_use_input_strings(self):
+        """이전 턴 assistant의 tool_use 인자 (예: 파일 경로)가 다음 요청에 다시 들어옴."""
+        body = {"messages": [{
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "x", "name": "Read",
+                 "input": {"file_path": "/Users/me/.env",
+                           "encoding": "utf-8",
+                           "max_size": 1024}},  # int는 무시
+            ],
+        }]}
+        texts = extract_request_texts(body, PROVIDER_ANTHROPIC)
+        # 문자열 값만 추출
+        paths = [p for p, _ in texts]
+        assert ["messages", 0, "content", 0, "input", "file_path"] in paths
+        assert ["messages", 0, "content", 0, "input", "encoding"] in paths
+        # int 값(max_size)은 추출 X
+        assert ["messages", 0, "content", 0, "input", "max_size"] not in paths
+
+    def test_full_history_processed(self):
+        """매 요청에 user/assistant 전체 히스토리가 모두 처리됨."""
+        body = {"messages": [
+            {"role": "user", "content": "AKIAIOSFODNN7EXAMPLE 사용"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "AKIAIOSFODNN7EXAMPLE을 사용하겠습니다"},
+                {"type": "tool_use", "id": "x", "name": "Read",
+                 "input": {"file_path": "/secret/.env"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "x",
+                 "content": "TOKEN=ghp_example_token_value"},
+            ]},
+        ]}
+        texts = extract_request_texts(body, PROVIDER_ANTHROPIC)
+        # 4개 추출:
+        # - messages[0].content (user 첫 메시지, string)
+        # - messages[1].content[0].text (assistant text)
+        # - messages[1].content[1].input.file_path (assistant tool_use)
+        # - messages[2].content[0].content (user tool_result)
+        assert len(texts) == 4
+        values = [v for _, v in texts]
+        assert "AKIAIOSFODNN7EXAMPLE 사용" in values
+        assert "AKIAIOSFODNN7EXAMPLE을 사용하겠습니다" in values
+        assert "/secret/.env" in values
+        assert "TOKEN=ghp_example_token_value" in values
+
+
 class TestExtractAnthropicResponse:
     def test_simple(self):
         body = {"content": [{"type": "text", "text": "hi"}]}
         texts = extract_response_texts(body, PROVIDER_ANTHROPIC)
         assert texts == [(["content", 0, "text"], "hi")]
 
-    def test_skips_non_text(self):
+    def test_extracts_tool_use_input(self):
+        """응답에 tool_use가 포함된 경우 input의 string 값들도 추출."""
         body = {"content": [
-            {"type": "tool_use", "id": "x", "name": "y"},
+            {"type": "tool_use", "id": "x", "name": "Read",
+             "input": {"file_path": "/Users/me/.env"}},
             {"type": "text", "text": "after tool"},
         ]}
         texts = extract_response_texts(body, PROVIDER_ANTHROPIC)
-        assert texts == [(["content", 1, "text"], "after tool")]
+        paths = [p for p, _ in texts]
+        # tool_use.input.file_path 추출됨
+        assert ["content", 0, "input", "file_path"] in paths
+        # text도 정상 추출
+        assert ["content", 1, "text"] in paths
+
+    def test_skips_image(self):
+        """image 블록은 의도적으로 추출 안 함."""
+        body = {"content": [
+            {"type": "image", "source": "..."},
+            {"type": "text", "text": "after image"},
+        ]}
+        texts = extract_response_texts(body, PROVIDER_ANTHROPIC)
+        assert texts == [(["content", 1, "text"], "after image")]
 
 
 class TestSetByPath:
@@ -828,13 +1762,21 @@ class TestSetByPath:
         body = {"a": [{"b": [{"c": "x"}]}]}
         set_by_path(body, ["a", 0, "b", 0, "c"], "y")
         assert body["a"][0]["b"][0]["c"] == "y"
+
+    def test_set_tool_result_content(self):
+        """tool_result.content 경로에 set."""
+        body = {"messages": [{"content": [
+            {"type": "tool_result", "content": "old result"},
+        ]}]}
+        set_by_path(body, ["messages", 0, "content", 0, "content"], "new result")
+        assert body["messages"][0]["content"][0]["content"] == "new result"
 ```
 
 ### 4-11. Phase별 산출물
 
 - **Phase 1 (~11:00)**: `addon.py`로 mitmdump 띄우면 통과. `pipeline.process_request`가 Mock B/C(`agentguard.mocks.detection_mock`, `agentguard.mocks.tokenizer_mock`) 임포트해서 동작. `claude code` 1회 왕복 + AKIA 키 1개 마스킹 + 응답 복원 확인.
-- **Phase 2 (~13:00)**: 진짜 B/C로 import 전환. AWS + KR_NAME + KR_PHONE 3종 탐지·치환·복원.
-- **Phase 3 (~15:30)**: `extract_request_texts`의 list content (이미지 첨부 등) 케이스, `text_pair` 이벤트 보강.
+- **Phase 2 (~13:00)**: 진짜 B/C로 import 전환. AWS + KR_NAME + KR_PHONE 3종 탐지·치환·복원. **`tool_result` 처리 검증** (claude code가 .env 읽기 시나리오).
+- **Phase 3 (~15:30)**: 멀티턴 처리(N-turn 히스토리 모두 마스킹 일관성), `text_pair` 이벤트 보강.
 - **Phase 4**: 시간 남으면 Gemini host 추가 (`api_parser.py`의 `_PROVIDER_HOSTS` 매핑 + `_extract_gemini_request/response`).
 
 ---
@@ -851,30 +1793,51 @@ class TestSetByPath:
 
 ```python
 # agentguard/detection.py
+
+# ── 주 인터페이스 (batch) — pipeline.py가 사용 ──
+def detect_batch(texts: list[str], session_id: str) -> dict:
+    """여러 텍스트 동시 탐지.
+
+    반환 형식:
+        {
+            "session_id": str,
+            "results": {
+                "<sha256_hash>": {
+                    "text_preview": str,    # 앞 50자 + "..." (디버깅용)
+                    "detections": [
+                        {"type": str, "value": str, "start": int,
+                         "end": int, "confidence": float},
+                        ...
+                    ]
+                },
+                ...  # 각 입력 텍스트별로 1개 항목
+            }
+        }
+    """
+
+# ── 단일 호출 wrapper — 호환성 유지 ──
 def detect(text: str) -> list[dict]:
-    """텍스트에서 모든 시크릿/PII를 탐지.
+    """단일 텍스트 탐지. detect_batch의 wrapper.
 
-    반환 dict 형식:
-        {"type": str, "value": str, "start": int, "end": int, "confidence": float}
-
-    type은 agentguard.types의 상수 중 하나 (예: AWS_ACCESS_KEY, KR_NAME).
-    인덱스(start)는 오름차순 정렬됨.
+    반환: [{"type", "value", "start", "end", "confidence"}, ...]
     """
 ```
 
 **계약**:
-
-- 입력에 매치가 없으면 빈 리스트 반환
-- 결과는 반드시 `start` 오름차순 정렬
+- `detect_batch` 결과의 키는 `turn_cache.hash_text(text)`와 **반드시 같은 함수**(SHA-256)로 생성
+- `texts` 리스트의 모든 항목에 대해 `text_hash` 키가 results에 존재 (탐지 0개여도 빈 detections 리스트로)
+- 매치가 없으면 `detections: []` (키는 존재)
+- 결과 detections는 반드시 `start` 오름차순 정렬
 - 오버랩 발생 시: confidence 높은 것 우선, 같으면 더 긴 매치 우선
-- 한 번 호출에 모든 detection 완료 (스트리밍 입력 미지원)
 - type 값은 `agentguard.types`의 문자열 상수 그대로 사용 (직접 리터럴 금지)
+- `session_id`는 현재 사용 안 함 (이벤트 emit, 향후 session-aware 패턴 등에서 사용 예정)
 
 ### 5-3. 내부 구조
 
 ```python
 # agentguard/detection.py
 from __future__ import annotations
+import hashlib
 import math
 import re
 from collections import Counter
@@ -883,8 +1846,28 @@ from collections.abc import Callable
 from agentguard import types as T
 
 
+def detect_batch(texts: list[str], session_id: str) -> dict:
+    """주 진입점 — pipeline.py가 호출."""
+    results: dict[str, dict] = {}
+    for text in texts:
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        detections = _detect_one(text)
+        preview = text[:50] + ("..." if len(text) > 50 else "")
+        results[h] = {
+            "text_preview": preview,
+            "detections": detections,
+        }
+    return {"session_id": session_id, "results": results}
+
+
 def detect(text: str) -> list[dict]:
-    """공개 API. 모든 엔진 결과를 통합하여 반환."""
+    """단일 호출 wrapper. detect_batch의 첫 결과 반환."""
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return detect_batch([text], "")["results"][h]["detections"]
+
+
+def _detect_one(text: str) -> list[dict]:
+    """단일 텍스트에 모든 엔진 적용 → 통합 결과."""
     results: list[dict] = []
     results += _detect_regex(text)
     results += _detect_presidio(text)
@@ -893,6 +1876,8 @@ def detect(text: str) -> list[dict]:
         sorted(results, key=lambda d: (d["start"], -d["confidence"]))
     )
 ```
+
+> **`hashlib.sha256` 직접 사용**: `turn_cache.hash_text()`도 같은 알고리즘이지만, B는 `turn_cache`를 import하지 않는다 (의존성 방향 보호 — 레이어 분리). 두 모듈이 SHA-256 동일 함수를 독립 사용해도 결과는 항상 같음.
 
 ### 5-4. 정규식 패턴 정의 + 동작
 
@@ -1069,7 +2054,6 @@ def _detect_presidio(text: str) -> list[dict]:
 ### 5-7. 한국어 이름 탐지
 
 **알고리즘**:
-
 1. 빈도 높은 한국 성씨 100개 (간소화 버전 ~80개) 로드
 2. 정규식으로 성씨 + 1~2글자 후보 추출
 3. 호칭/문맥에 따라 confidence 가산점
@@ -1215,12 +2199,12 @@ def _resolve_overlaps(detections: list[dict]) -> list[dict]:
 
 ### 5-9. 입출력 계약 (요약)
 
-| 호출                  | 입력 | 출력                          | 부작용                       |
-| --------------------- | ---- | ----------------------------- | ---------------------------- |
-| `detect(text)`        | str  | `list[dict]` (start asc 정렬) | 첫 호출에 Presidio lazy init |
-| `_validate_rrn(s)`    | str  | bool                          | 없음                         |
-| `_validate_brn(s)`    | str  | bool                          | 없음                         |
-| `_shannon_entropy(s)` | str  | float (bits/char)             | 없음                         |
+| 호출 | 입력 | 출력 | 부작용 |
+| --- | --- | --- | --- |
+| `detect(text)` | str | `list[dict]` (start asc 정렬) | 첫 호출에 Presidio lazy init |
+| `_validate_rrn(s)` | str | bool | 없음 |
+| `_validate_brn(s)` | str | bool | 없음 |
+| `_shannon_entropy(s)` | str | float (bits/char) | 없음 |
 
 ### 5-10. 테스트
 
@@ -1414,54 +2398,85 @@ class TestIntegration:
 
 ### 6-1. 책임
 
-1. **Tokenize**: 진짜값 1개 → format-preserving 가짜값 1개 (결정적)
-2. **Store**: 매핑을 메모리 dict에 저장 (in-memory MVP)
-3. **Restore**: 응답 텍스트에서 가짜 → 진짜 모두 복원 (퍼지 매칭 포함)
-4. **Reuse**: 같은 세션에서 같은 진짜 → 항상 같은 가짜
+1. **Tokenize**: 진짜값 → format-preserving 가짜값 batch 변환 (결정적)
+2. **Store**: 매핑을 메모리 SQLite (`:memory:`)에 저장
+3. **Restore**: 가짜 토큰 batch lookup → 진짜값 반환
+4. **Reuse**: 같은 세션에서 같은 진짜 → 항상 같은 가짜 (인덱스로 O(log n) 조회)
 
-> **MVP는 in-memory dict만 사용.** AES-256-GCM 암호화 SQLite는 v2 옵션 (ARCHITECTURE.md §5-5). 이유: 디스크에 매핑이 닿지 않는 게 가장 단순하고 강력한 보안 모델 + 9시간 해커톤에 친화적.
+> **MVP는 메모리 SQLite (`:memory:`)**. 디스크에 닿지 않음. 파일 SQLite + AES-256-GCM은 v2 옵션 (ARCHITECTURE.md §5-5, §9-2). SQLite를 dict 대신 쓰는 이유: 인덱스로 재사용 검사 빠름, batch 쿼리(`WHERE fake IN (...)`) 한 줄, 동시성 내장.
 
 ### 6-2. 인터페이스
 
 ```python
 # agentguard/tokenizer.py
-def tokenize(value: str, type: str, session_id: str) -> str:
-    """진짜값 1개 → format-preserving 가짜값 1개.
 
-    같은 (value, type, session_id) 입력 → 항상 같은 출력 (결정적).
-    내부에서 매핑 저장.
+# ── 주 인터페이스 (batch) — pipeline.py가 사용 ──
+def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
+    """진짜 → 가짜 batch 변환.
+
+    입력: [{"value": str, "type_": str}, ...]
+    반환: [{"value": str, "type_": str, "fake": str}, ...]  (입력 순서 보존)
+
+    같은 (value, type_, session_id) 입력 → 항상 같은 fake (결정적).
+    중복 입력은 같은 fake 반환 (idempotent).
+    내부에서 SQLite mappings 테이블에 저장.
     """
 
-def restore(text: str, session_id: str) -> str:
-    """텍스트에서 모든 fake → real 복원. 퍼지 매칭 포함."""
+def restore_batch(fakes: list[str], session_id: str) -> list[dict]:
+    """가짜 → 진짜 batch lookup.
+
+    반환: [{"fake": str, "real": str, "type_": str}, ...]
+
+    SQLite WHERE fake IN (...) 쿼리 1번으로 처리.
+    매핑 없는 fake는 결과에서 제외 (없는 키는 응답 리스트에서 빠짐).
+    """
+
+def restore_all_in_session(session_id: str) -> list[dict]:
+    """세션의 모든 매핑 lookup. 응답 처리에서 사용.
+
+    응답 텍스트에 어떤 fake가 들어있을지 모르므로 일단 다 가져와서
+    A가 길이 내림차순으로 텍스트에서 replace.
+
+    반환: [{"fake": str, "real": str, "type_": str}, ...]
+    """
+
+# ── 단일 호출 wrapper — 호환성 유지 ──
+def tokenize(value: str, type_: str, session_id: str) -> str:
+    """단일 값 호출. tokenize_batch의 wrapper."""
+
+def clear_session(session_id: str) -> None:
+    """세션 종료 시 매핑 삭제. SQLite DELETE 1번."""
 ```
 
 **계약**:
+- `tokenize_batch`: 입력 순서와 출력 순서 동일
+- `tokenize_batch`: 같은 (value, type_, session_id) → 항상 같은 fake (결정적 + DB 재사용)
+- `restore_batch`: 매핑 없는 fake는 결과에서 **제외** (입력 길이 ≥ 출력 길이)
+- `type_` 필드명은 Python 키워드 `type` 회피용 (SQL 컬럼 이름은 `type` 유지)
+- 동기 함수. mitmproxy 핸들러가 sync이므로
+- 멀티스레드 안전: `check_same_thread=False` + `threading.Lock`
 
-- `tokenize()`는 단일 값에 대해 호출 (text 단위 아님). pipeline.py가 detection 1개씩 호출.
-- 같은 세션에서 같은 (value, type) 입력은 항상 같은 fake 반환 (멀티턴 일관성).
-- `restore()`는 매핑 DB 조회 시 `session_id`로 스코프 제한. 다른 세션 매핑은 보지 않음.
-- 동기 함수. mitmproxy 핸들러가 sync이므로.
-- 복원 실패는 silent (text를 그대로 반환). 통계는 emit로.
-
-### 6-3. 모듈 구조
+### 6-3. SQLite 스키마 + 모듈 구조
 
 ```python
 # agentguard/tokenizer.py
 """
-Format-preserving tokenizer + in-memory 매핑 저장소.
+Format-preserving tokenizer + 메모리 SQLite 매핑 저장소 (:memory:).
 
 설계 원칙:
-- 1 호출 1 값. text 단위 처리는 pipeline.py(A)가 담당.
-- 매핑은 메모리 dict. 디스크에 안 닿음.
-- 결정적: 같은 (value, type, session_id) → 항상 같은 fake.
+- batch 우선 (pipeline.py가 batch로 호출)
+- 메모리 SQLite — 디스크 미접촉
+- 결정적: 같은 (value, type_, session_id) → 같은 fake
+- thread-safe: check_same_thread=False + Lock
 """
 from __future__ import annotations
 import hashlib
 import random
 import re
+import sqlite3
 import time
 from collections.abc import Callable
+from threading import Lock
 
 from faker import Faker
 
@@ -1469,104 +2484,130 @@ from agentguard import types as T
 from agentguard.events import emit
 
 
-# ── 매핑 저장소 (in-memory) ────────────────────────────────────────
-# 구조: session_id → list of mapping rows
-# 각 row: {"fake": str, "real": str, "type": str, "created_at": int}
-_mappings: dict[str, list[dict]] = {}
-
-# 빠른 조회용 인덱스: (session_id, real, type) → fake (재사용 검사)
-_real_index: dict[tuple[str, str, str], str] = {}
-
-# 빠른 조회용 인덱스: (session_id, fake) → real (복원용 직접 매칭)
-_fake_index: dict[tuple[str, str], str] = {}
+# ── SQLite (:memory:) ──────────────────────────────────────
+_db: sqlite3.Connection | None = None
+_db_lock = Lock()
 
 
-def tokenize(value: str, type_: str, session_id: str) -> str:
-    """진짜 → 가짜. 결정적이고 멀티턴 일관성 보장."""
-    # 1. 같은 진짜를 이미 본 적 있는지 — 멀티턴 일관성
-    key = (session_id, value, type_)
-    if key in _real_index:
-        existing_fake = _real_index[key]
-        emit("tokenize_reuse",
-             session_id=session_id,
-             type=type_,
-             fake_preview=existing_fake[:8])
-        return existing_fake
-
-    # 2. 새 가짜 생성
-    fake = _generate_fake(value, type_, session_id)
-
-    # 3. 저장
-    row = {
-        "fake": fake,
-        "real": value,
-        "type": type_,
-        "created_at": int(time.time()),
-    }
-    _mappings.setdefault(session_id, []).append(row)
-    _real_index[key] = fake
-    _fake_index[(session_id, fake)] = value
-
-    return fake
+def _get_db() -> sqlite3.Connection:
+    global _db
+    if _db is None:
+        _db = sqlite3.connect(":memory:", check_same_thread=False)
+        _init_db(_db)
+    return _db
 
 
-def restore(text: str, session_id: str) -> str:
-    """텍스트에서 모든 fake를 real로 복원. 퍼지 매칭 포함."""
-    rows = _mappings.get(session_id, [])
-    if not rows:
-        return text  # 매핑 없으면 그대로
+def _init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS mappings (
+            session_id TEXT    NOT NULL,
+            fake       TEXT    NOT NULL,
+            real       TEXT    NOT NULL,
+            type       TEXT    NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (session_id, fake)
+        );
+        CREATE INDEX IF NOT EXISTS idx_real
+            ON mappings (session_id, real, type);
+    """)
+    conn.commit()
 
-    out = text
-    failed: list[str] = []
 
-    # fake 길이 내림차순 (긴 것부터 — 짧은 fake가 긴 fake의 부분이면 문제 회피)
-    for row in sorted(rows, key=lambda r: -len(r["fake"])):
-        fake = row["fake"]
-        real = row["real"]
+# ── 주 인터페이스 (batch) ──────────────────────────────────
+def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
+    """진짜 → 가짜 batch 변환. 결정적 + DB 재사용."""
+    out: list[dict] = []
+    now = int(time.time())
 
-        # 1. 정확 매칭
-        if fake in out:
-            out = out.replace(fake, real)
-            continue
+    with _db_lock:
+        conn = _get_db()
+        for item in items:
+            value = item["value"]
+            type_ = item["type_"]
 
-        # 2. 퍼지 매칭 (공백/대시 변형 + 대소문자 무시)
-        # 너무 짧은 fake는 false positive 위험 — 정확 매칭만
-        if len(fake) < 6:
-            failed.append(fake)
-            continue
+            # 1. 재사용 검사 (idx_real 인덱스 사용)
+            cur = conn.execute(
+                "SELECT fake FROM mappings "
+                "WHERE session_id=? AND real=? AND type=? LIMIT 1",
+                (session_id, value, type_),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                fake = row[0]
+                emit("tokenize_reuse",
+                     session_id=session_id, type=type_, fake_preview=fake[:8])
+                out.append({"value": value, "type_": type_, "fake": fake})
+                continue
 
-        fuzzy = _to_fuzzy_pattern(fake)
-        new_out, n = fuzzy.subn(lambda _: real, out)
-        if n > 0:
-            out = new_out
-        else:
-            failed.append(fake)
-            emit("restore_fail", session_id=session_id, fake_token=fake[:12])
+            # 2. 새 가짜 생성 (결정적 시드 + format-preserving)
+            fake = _generate_fake(value, type_, session_id)
+
+            # 3. SQLite INSERT (충돌 시 무시 — 동시 호출 방어)
+            conn.execute(
+                "INSERT OR IGNORE INTO mappings "
+                "(session_id, fake, real, type, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (session_id, fake, value, type_, now),
+            )
+            emit("tokenize",
+                 session_id=session_id, type=type_, fake_preview=fake[:8])
+            out.append({"value": value, "type_": type_, "fake": fake})
+
+        conn.commit()
 
     return out
 
 
+def restore_batch(fakes: list[str], session_id: str) -> list[dict]:
+    """가짜 → 진짜 batch lookup. WHERE fake IN (...) 쿼리 1번."""
+    if not fakes:
+        return []
+
+    placeholders = ",".join("?" * len(fakes))
+    with _db_lock:
+        cur = _get_db().execute(
+            f"SELECT fake, real, type FROM mappings "
+            f"WHERE session_id=? AND fake IN ({placeholders})",
+            (session_id, *fakes),
+        )
+        rows = cur.fetchall()
+    return [{"fake": r[0], "real": r[1], "type_": r[2]} for r in rows]
+
+
+def restore_all_in_session(session_id: str) -> list[dict]:
+    """세션의 모든 매핑 반환. 응답 처리용 (어떤 fake가 등장할지 모름)."""
+    with _db_lock:
+        cur = _get_db().execute(
+            "SELECT fake, real, type FROM mappings WHERE session_id=?",
+            (session_id,),
+        )
+        rows = cur.fetchall()
+    return [{"fake": r[0], "real": r[1], "type_": r[2]} for r in rows]
+
+
+# ── 단일 호출 wrapper ──────────────────────────────────────
+def tokenize(value: str, type_: str, session_id: str) -> str:
+    """단일 호출 wrapper. tokenize_batch의 첫 결과."""
+    result = tokenize_batch([{"value": value, "type_": type_}], session_id)
+    return result[0]["fake"]
+
+
 def clear_session(session_id: str) -> None:
-    """세션 종료 시 메모리 wipe."""
-    rows = _mappings.pop(session_id, [])
-    for row in rows:
-        _real_index.pop((session_id, row["real"], row["type"]), None)
-        _fake_index.pop((session_id, row["fake"]), None)
+    """세션 종료 시 매핑 삭제."""
+    with _db_lock:
+        conn = _get_db()
+        conn.execute("DELETE FROM mappings WHERE session_id=?", (session_id,))
+        conn.commit()
 
 
 # ── 결정적 시드 ─────────────────────────────────────────────────
 def _deterministic_seed(value: str, type_: str, session_id: str) -> int:
-    """같은 (value, type, session_id) → 같은 시드."""
+    """같은 (value, type_, session_id) → 같은 시드."""
     h = hashlib.sha256(f"{session_id}|{type_}|{value}".encode()).digest()
     return int.from_bytes(h[:8], "big")
-
-
-# ── 퍼지 매칭 ───────────────────────────────────────────────────
-def _to_fuzzy_pattern(fake: str) -> re.Pattern:
-    """공백/대시가 사이 어디든 들어올 수 있게 + 대소문자 무시."""
-    flexible = "[\\s-]*".join(re.escape(c) for c in fake)
-    return re.compile(flexible, re.IGNORECASE)
 ```
+
+> **응답 텍스트 치환은 A 책임**: v1과 달리 C는 lookup만 제공한다. 텍스트에서 fake → real 슬라이싱은 pipeline.py에서 길이 내림차순 정렬 후 `str.replace` (퍼지 매칭은 §6-7 참고).
 
 ### 6-4. ⭐ Format-preserving 가짜 생성
 
@@ -1748,7 +2789,6 @@ def test_rrn_synthesis_validity():
 **필요 시점**: 사용자가 cmux 세션을 재시작해도 매핑이 살아있어야 할 때.
 
 **구현 개요**:
-
 ```python
 # agentguard/tokenizer_db.py (v2 — 별도 파일로 분리)
 import keyring
@@ -1784,7 +2824,6 @@ def save_mapping_encrypted(session_id, fake, real, type_, key):
 ```
 
 **스키마**:
-
 ```sql
 CREATE TABLE mappings (
     session_id TEXT,
@@ -1801,11 +2840,15 @@ CREATE TABLE mappings (
 
 ### 6-7. 입출력 계약 (요약)
 
-| 호출                                | 입력          | 출력         | 부작용                |
-| ----------------------------------- | ------------- | ------------ | --------------------- |
-| `tokenize(value, type, session_id)` | str, str, str | str (가짜)   | \_mappings 갱신, emit |
-| `restore(text, session_id)`         | str, str      | str (복원본) | emit (실패 시)        |
-| `clear_session(session_id)`         | str           | None         | \_mappings에서 제거   |
+| 호출 | 입력 | 출력 | 부작용 |
+| --- | --- | --- | --- |
+| `tokenize_batch(items, sid)` | list[dict], str | list[dict] (입력 순서) | SQLite INSERT, emit |
+| `restore_batch(fakes, sid)` | list[str], str | list[dict] (매핑 있는 것만) | 없음 (read-only) |
+| `restore_all_in_session(sid)` | str | list[dict] (세션의 모든 매핑) | 없음 (read-only) |
+| `tokenize(value, type_, sid)` | str, str, str | str (가짜) | tokenize_batch wrapper |
+| `clear_session(sid)` | str | None | SQLite DELETE |
+| `_generate_fake(value, type_, sid)` | str, str, str | str (결정적 가짜) | 없음 (순수) |
+| `_fake_korean_rrn(seed)` | int | str (체크섬 통과, mm∈13~19) | 없음 |
 
 ### 6-8. 테스트
 
@@ -1822,13 +2865,56 @@ from agentguard.detection import _validate_rrn, _validate_brn
 
 @pytest.fixture(autouse=True)
 def clean_session():
-    """각 테스트 후 매핑 비움."""
+    """각 테스트 후 SQLite 비움."""
     yield
-    tokenizer._mappings.clear()
-    tokenizer._real_index.clear()
-    tokenizer._fake_index.clear()
+    # 모든 세션 wipe (테스트 격리)
+    with tokenizer._db_lock:
+        conn = tokenizer._get_db()
+        conn.execute("DELETE FROM mappings")
+        conn.commit()
 
 
+# ── tokenize_batch ────────────────────────────────────
+class TestBatchInterface:
+    def test_input_output_order_preserved(self):
+        items = [
+            {"value": "AKIAIOSFODNN7EXAMPLE", "type_": T.AWS_ACCESS_KEY},
+            {"value": "김민수", "type_": T.KR_NAME},
+            {"value": "010-1234-5678", "type_": T.KR_PHONE},
+        ]
+        result = tokenizer.tokenize_batch(items, "s1")
+        assert len(result) == 3
+        assert result[0]["value"] == "AKIAIOSFODNN7EXAMPLE"
+        assert result[1]["value"] == "김민수"
+        assert result[2]["value"] == "010-1234-5678"
+        # 모두 fake 필드 있음
+        for r in result:
+            assert "fake" in r
+            assert r["fake"] != r["value"]
+
+    def test_batch_idempotent(self):
+        items = [{"value": "김민수", "type_": T.KR_NAME}] * 3
+        result = tokenizer.tokenize_batch(items, "s1")
+        # 같은 입력 3개 → 같은 fake 3개
+        assert result[0]["fake"] == result[1]["fake"] == result[2]["fake"]
+        # DB에는 row 1개만
+        assert len(tokenizer.restore_all_in_session("s1")) == 1
+
+    def test_restore_batch_filters_unknown(self):
+        tokenizer.tokenize_batch(
+            [{"value": "AKIAIOSFODNN7EXAMPLE", "type_": T.AWS_ACCESS_KEY}],
+            "s1",
+        )
+        fake_existing = tokenizer.restore_all_in_session("s1")[0]["fake"]
+        result = tokenizer.restore_batch(
+            [fake_existing, "NONEXISTENT_FAKE_TOKEN"], "s1"
+        )
+        # 매핑 있는 fake만 반환됨 (없는 건 제외)
+        assert len(result) == 1
+        assert result[0]["fake"] == fake_existing
+
+
+# ── format-preserving ─────────────────────────────────
 class TestFormatPreserving:
     def test_aws_access_key_format(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
@@ -1845,14 +2931,16 @@ class TestFormatPreserving:
         assert 2 <= len(fake) <= 4
 
 
+# ── 결정성 ────────────────────────────────────────────
 class TestDeterminism:
     def test_same_input_same_output(self):
         f1 = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
-        # clear (시뮬레이션) — 다른 프로세스에서 다시 만들어도 같아야
-        tokenizer._mappings.clear()
-        tokenizer._real_index.clear()
+        # DB wipe (다른 프로세스 시뮬레이션)
+        with tokenizer._db_lock:
+            tokenizer._get_db().execute("DELETE FROM mappings")
+            tokenizer._get_db().commit()
         f2 = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
-        assert f1 == f2
+        assert f1 == f2  # 결정적 시드라 같음
 
     def test_different_session_different_output(self):
         f1 = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
@@ -1860,15 +2948,24 @@ class TestDeterminism:
         assert f1 != f2  # 매우 높은 확률로 다름
 
 
+# ── 멀티턴 일관성 ──────────────────────────────────────
 class TestMultiTurnConsistency:
     def test_reuse_within_session(self):
         f1 = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
         f2 = tokenizer.tokenize("김민수", T.KR_NAME, "s1")
         assert f1 == f2
-        # 재사용은 같은 row 1개만 저장됨
-        assert len(tokenizer._mappings["s1"]) == 1
+        # DB row 1개만 (재사용으로 INSERT 안 됨)
+        assert len(tokenizer.restore_all_in_session("s1")) == 1
+
+    def test_idx_real_uses_index(self):
+        """idx_real 인덱스가 동작 — 같은 (session_id, real, type)는 1개."""
+        # 같은 real을 100번 tokenize → DB에 row 1개
+        for _ in range(100):
+            tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
+        assert len(tokenizer.restore_all_in_session("s1")) == 1
 
 
+# ── RRN 합성 ──────────────────────────────────────────
 class TestRRNSynthesis:
     def test_all_seeds_pass_checksum(self):
         for seed in range(100):
@@ -1876,6 +2973,7 @@ class TestRRNSynthesis:
             assert _validate_rrn(rrn), f"seed={seed}: {rrn}"
 
     def test_mm_in_invalid_range(self):
+        """13~19월: 진짜 시민과 충돌 회피."""
         for seed in range(100):
             rrn = tokenizer._fake_korean_rrn(seed)
             mm = int(rrn[2:4])
@@ -1889,51 +2987,46 @@ class TestBRNSynthesis:
             assert _validate_brn(brn), f"seed={seed}: {brn}"
 
 
-class TestRestore:
-    def test_exact_match(self):
+# ── 라운드 트립 (응답 처리는 A 책임이지만, restore_batch 검증) ──
+class TestRoundTrip:
+    def test_restore_batch_returns_real(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        text = f"deploy with {fake} please"
-        restored = tokenizer.restore(text, "s1")
-        assert "AKIAIOSFODNN7EXAMPLE" in restored
-        assert fake not in restored
-
-    def test_round_trip(self):
-        original = "AKIAIOSFODNN7EXAMPLE"
-        fake = tokenizer.tokenize(original, T.AWS_ACCESS_KEY, "s1")
-        restored = tokenizer.restore(fake, "s1")
-        assert restored == original
+        result = tokenizer.restore_batch([fake], "s1")
+        assert len(result) == 1
+        assert result[0]["real"] == "AKIAIOSFODNN7EXAMPLE"
+        assert result[0]["type_"] == T.AWS_ACCESS_KEY
 
     def test_other_session_not_restored(self):
         fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        # 다른 세션에서는 복원 안 됨
-        restored = tokenizer.restore(fake, "s2")
-        assert restored == fake  # 그대로
-
-    def test_fuzzy_with_spaces(self):
-        # LLM이 fake 토큰 사이에 공백을 끼웠다고 가정
-        fake = tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
-        # 임의로 공백/대시 삽입
-        spaced = fake[:5] + " " + fake[5:10] + "-" + fake[10:]
-        text = f"key is {spaced}"
-        restored = tokenizer.restore(text, "s1")
-        assert "AKIAIOSFODNN7EXAMPLE" in restored
+        # 다른 세션에서는 lookup 결과 없음
+        result = tokenizer.restore_batch([fake], "s2")
+        assert result == []
 
 
+# ── 세션 격리 ─────────────────────────────────────────
 class TestSessionIsolation:
     def test_clear_session_wipes(self):
         tokenizer.tokenize("김민수", T.KR_NAME, "s1")
         tokenizer.tokenize("이영희", T.KR_NAME, "s2")
         tokenizer.clear_session("s1")
-        assert "s1" not in tokenizer._mappings
-        assert "s2" in tokenizer._mappings
+        assert tokenizer.restore_all_in_session("s1") == []
+        assert len(tokenizer.restore_all_in_session("s2")) == 1
+
+    def test_pk_uniqueness(self):
+        """PRIMARY KEY (session_id, fake) 강제."""
+        # 동일 fake 충돌은 INSERT OR IGNORE로 무시됨 — 에러 안 남
+        tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
+        tokenizer.tokenize("AKIAIOSFODNN7EXAMPLE", T.AWS_ACCESS_KEY, "s1")
+        # 1개만 존재
+        assert len(tokenizer.restore_all_in_session("s1")) == 1
 ```
 
 ### 6-9. Phase별 산출물
 
-- **Phase 1 (~11:00)**: `tokenize`, `restore` 시그니처 + AWS_ACCESS_KEY + KR_NAME만 동작. format-preserving + 결정적. 이걸로 A의 mock 대체.
-- **Phase 2 (~13:00)**: KR_PHONE + KR_RRN(체크섬 합성) + EMAIL 추가. 멀티턴 테스트.
-- **Phase 3 (~15:30)**: 나머지 모든 type + 퍼지 매칭 정교화 + emit 보강.
-- **Phase 4**: 시간 남으면 (a) v2 SQLite + AES-256-GCM 암호화, (b) `clear_session` CLI 추가.
+- **Phase 1 (~11:00)**: `tokenize_batch`, `restore_batch`, `tokenize` wrapper 시그니처 + AWS_ACCESS_KEY + KR_NAME만 동작. SQLite (`:memory:`) 초기화. 이걸로 A의 mock 대체.
+- **Phase 2 (~13:00)**: KR_PHONE + KR_RRN (체크섬 합성) + EMAIL 추가. 멀티턴 테스트 (재사용 검증).
+- **Phase 3 (~15:30)**: 나머지 모든 type + emit 보강 + `restore_all_in_session` 메서드 검증.
+- **Phase 4**: 시간 남으면 (a) 파일 SQLite + AES-256-GCM 암호화 (v2), (b) `clear_session` CLI.
 
 ---
 
@@ -1958,7 +3051,6 @@ async def run_tui(session_id: str = "") -> None:
 ```
 
 **계약**:
-
 - TUI는 다른 비즈니스 모듈(proxy/detector/tokenizer/database)을 **직접 import 하지 않는다**. `events.py`의 `consume()`만 사용.
 - 종료: 사용자가 `Ctrl+C` 누르거나 main이 task cancel.
 - 이벤트 처리 실패가 TUI 전체 멈춤으로 이어지지 않게 try/except로 감쌈.
@@ -1970,6 +3062,7 @@ async def run_tui(session_id: str = "") -> None:
 ┌────────────── AgentGuard Live ──────────────────────────────┐
 │ Session: s_a3b7  |  Requests: 3  |  Mappings: 5 (reuse: 1)   │
 │                  |  Avg Latency: 1240ms                      │
+│ Cache: 18 hits / 2 miss = 90%                                │
 │ Top detected: aws_access_key:2, kr_name:1, kr_phone:1        │
 ├──────────────────────┬──────────────────────────────────────┤
 │ 원본 (사용자 시점)   │ 변조본 (LLM 시점)                    │
@@ -1981,9 +3074,17 @@ async def run_tui(session_id: str = "") -> None:
 │ 010-1234-5678        │ 010-8273-4019                        │
 │                      │                                      │
 ├──────────────────────┴──────────────────────────────────────┤
+│ ⚠ Server Tool 품질 경고 (critical)              ★ 빨강     │
+│  tools: web_search, code_execution                          │
+│  types: AWS_ACCESS_KEY, KR_NAME                             │
+│  마스킹된 데이터로 도구가 실행됩니다.                        │
+│  결과 정확도 검증 권장. (보안 경고 아님)                     │
+├─────────────────────────────────────────────────────────────┤
 │ Recent Events                                               │
 │  12:34:01  START    req=a3f9 anthropic /v1/messages         │
+│  12:34:01  CACHE    req=a3f9 miss hash=ab12 (new message)   │
 │  12:34:01  DETECT   req=a3f9 aws_access_key,kr_name (3)     │
+│  12:34:01  WARN     req=a3f9 critical web_search,code_exec  │
 │  12:34:01  TOKEN    req=a3f9 aws_access_key → AKIAFAKE…     │
 │  12:34:01  TOKEN    req=a3f9 kr_name → 박지훈…              │
 │  12:34:01  SENT     req=a3f9 body=1238B                     │
@@ -1992,6 +3093,13 @@ async def run_tui(session_id: str = "") -> None:
 │  12:34:03  DONE     req=a3f9 total=1850ms                   │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+**경고 패널 색상**:
+- `severity="critical"` → 빨강 테두리 + 빨강 텍스트 (시크릿류 탐지)
+- `severity="warning"` → 노랑 테두리 + 노랑 텍스트 (PII만 탐지)
+- 경고 없음 → 패널 자체 숨김 (깨끗한 화면)
+
+**경고 패널은 항상 "품질 경고"임을 표시**: 보안 경고와 혼동되지 않게 화면에 명시. 사용자가 "AgentGuard가 차단했나?" 오인하지 않도록.
 
 ### 7-4. TUIState — 상태 컨테이너
 
@@ -2053,6 +3161,14 @@ class TUIState:
         default_factory=lambda: deque(maxlen=RECENT_EVENTS_MAX)
     )
 
+    # ★ 캐시 통계
+    cache_hits: int = 0
+    cache_misses: int = 0
+
+    # ★ Server tool 품질 경고 — 가장 최근 1개만 표시
+    # (None이면 패널 자체 숨김)
+    last_server_tool_warning: dict | None = None
+
     def apply(self, event: Event) -> None:
         """이벤트 → state 갱신. 알 수 없는 kind는 recent_events에만 추가하고 통과."""
         self.recent_events.append(event)
@@ -2085,6 +3201,8 @@ class TUIState:
             ms = p.get("total_ms")
             if isinstance(ms, int):
                 self.recent_latencies_ms.append(ms)
+            # 새 요청 끝났는데 경고 없었다면, 30초 지난 경고는 자동 숨김
+            self._maybe_clear_warning()
         elif kind == "text_pair":
             # module_a/pipeline.py의 _tokenize_request에서 변환 직후 emit (§4-4)
             self.text_pairs.append(TextPair(
@@ -2093,6 +3211,28 @@ class TUIState:
                 transformed=p.get("transformed", ""),
                 timestamp=event.timestamp,
             ))
+        elif kind == "cache_hit":
+            self.cache_hits += 1
+        elif kind == "cache_miss":
+            self.cache_misses += 1
+        elif kind == "server_tool_warning":
+            # ★ 최근 경고만 보관. 새 요청에서 경고 없으면 _maybe_clear_warning에서 정리
+            self.last_server_tool_warning = {
+                "request_id": p.get("request_id", ""),
+                "severity": p.get("severity", "warning"),
+                "tools": list(p.get("tools", [])),
+                "types": list(p.get("types", [])),
+                "message": p.get("message", ""),
+                "timestamp": event.timestamp,
+            }
+
+    def _maybe_clear_warning(self) -> None:
+        """30초 지난 경고는 자동 숨김 (사용자가 다른 요청 처리 중일 때 정리)."""
+        if self.last_server_tool_warning is None:
+            return
+        ts = self.last_server_tool_warning["timestamp"]
+        if (datetime.now() - ts).total_seconds() > 30:
+            self.last_server_tool_warning = None
 
     @property
     def avg_latency_ms(self) -> int:
@@ -2103,6 +3243,11 @@ class TUIState:
     @property
     def total_mappings(self) -> int:
         return self.total_tokenize + self.total_reuse
+
+    @property
+    def cache_hit_rate(self) -> float:
+        total = self.cache_hits + self.cache_misses
+        return self.cache_hits / total if total > 0 else 0.0
 ```
 
 > **`text_pair` 이벤트에 대하여**: §3-1의 페이로드 표에 정의됨. 좌우 분할 시각화 전용으로 `module_a/pipeline.py`의 `process_request` (§4-4)에서 발행한다. payload 키: `request_id`, `direction`, `original`, `transformed`. 다른 모듈은 이 이벤트를 사용하지 않는다.
@@ -2123,17 +3268,20 @@ from rich.text import Text
 
 # 이벤트 종류 → (라벨, 색상)
 _EVENT_DISPLAY: dict[str, tuple[str, str]] = {
-    "request_start":     ("START   ", "blue"),
-    "detection":         ("DETECT  ", "yellow"),
-    "tokenize":          ("TOKEN   ", "cyan"),
-    "tokenize_reuse":    ("REUSE   ", "magenta"),
-    "request_sent":      ("SENT    ", "green"),
-    "response_received": ("RECV    ", "green"),
-    "restore":           ("RESTORE ", "cyan"),
-    "restore_fail":      ("R_FAIL  ", "red"),
-    "request_done":      ("DONE    ", "blue"),
-    "error":             ("ERROR   ", "red"),
-    "text_pair":         ("PAIR    ", "white"),
+    "request_start":         ("START   ", "blue"),
+    "detection":             ("DETECT  ", "yellow"),
+    "tokenize":              ("TOKEN   ", "cyan"),
+    "tokenize_reuse":        ("REUSE   ", "magenta"),
+    "request_sent":          ("SENT    ", "green"),
+    "response_received":     ("RECV    ", "green"),
+    "restore":               ("RESTORE ", "cyan"),
+    "restore_fail":          ("R_FAIL  ", "red"),
+    "request_done":          ("DONE    ", "blue"),
+    "error":                 ("ERROR   ", "red"),
+    "text_pair":             ("PAIR    ", "white"),
+    "cache_hit":             ("CACHE   ", "green"),
+    "cache_miss":            ("CACHE   ", "dim"),
+    "server_tool_warning":   ("WARN    ", "bright_red"),
 }
 
 
@@ -2148,6 +3296,13 @@ def _render_header(state: TUIState) -> Panel:
             f"[bold]Avg Latency:[/bold] {state.avg_latency_ms}ms"
         ),
     ]
+    # 캐시 통계 (이벤트 1번이라도 들어왔을 때만)
+    if state.cache_hits + state.cache_misses > 0:
+        rate_pct = int(state.cache_hit_rate * 100)
+        lines.append(
+            f"[dim]Cache:[/dim] {state.cache_hits} hits / "
+            f"{state.cache_misses} miss = [bold]{rate_pct}%[/bold]"
+        )
     if state.detection_by_type:
         top = ", ".join(
             f"{t}:{c}" for t, c in state.detection_by_type.most_common(4)
@@ -2205,6 +3360,54 @@ def _truncate_text(text: str, max_len: int = 240) -> Text:
     return Text(text[:max_len] + "…", style="default")
 
 
+def _render_server_tool_warning(state: TUIState) -> Panel | None:
+    """Server tool 품질 경고 패널.
+
+    last_server_tool_warning이 None이면 None 반환 (메인 루프에서 layout 숨김).
+    severity별 색상:
+      - critical → 빨강 (시크릿류 탐지)
+      - warning  → 노랑 (PII만 탐지)
+
+    이 경고는 **품질 경고**이지 보안 경고가 아니다 — 화면에 명시.
+    """
+    w = state.last_server_tool_warning
+    if w is None:
+        return None
+
+    severity = w["severity"]
+    if severity == "critical":
+        border = "bright_red"
+        icon = "⚠"
+        severity_label = "[bold bright_red]critical[/bold bright_red]"
+    else:
+        border = "yellow"
+        icon = "⚠"
+        severity_label = "[bold yellow]warning[/bold yellow]"
+
+    tools_str = ", ".join(w["tools"])
+    types_str = ", ".join(w["types"])
+
+    body = Text.assemble(
+        Text(f"{icon}  Server tool이 마스킹된 데이터로 작동합니다 ", style="bold"),
+        Text(f"({severity_label})\n", style=""),
+        ("\n", ""),
+        ("Tools: ", "dim"), (tools_str + "\n", "bold"),
+        ("Types: ", "dim"), (types_str + "\n", "bold"),
+        ("\n", ""),
+        (w["message"] + "\n", ""),
+        ("\n", ""),
+        ("※ 보안 경고가 아닙니다. 진짜 데이터는 외부로 나가지 않습니다.\n",
+         "italic dim"),
+        ("   결과 정확도 검증을 위한 품질 경고입니다.", "italic dim"),
+    )
+
+    return Panel(
+        body,
+        title="[bold]Server Tool 품질 경고[/bold]",
+        border_style=border,
+    )
+
+
 def _render_footer(state: TUIState) -> Panel:
     """최근 이벤트 로그 테이블."""
     table = Table.grid(padding=(0, 1), expand=True)
@@ -2260,6 +3463,7 @@ async def run_tui(session_id: str = "") -> None:
     layout.split_column(
         Layout(name="header", size=5),
         Layout(name="main"),
+        Layout(name="warning", size=0, visible=False),  # ★ 경고 시에만 표시
         Layout(name="footer", size=14),
     )
     layout["main"].split_row(
@@ -2274,6 +3478,15 @@ async def run_tui(session_id: str = "") -> None:
         layout["left"].update(_render_left(state))
         layout["right"].update(_render_right(state))
         layout["footer"].update(_render_footer(state))
+        # ★ 경고 패널 동적 표시/숨김
+        warning_panel = _render_server_tool_warning(state)
+        if warning_panel is not None:
+            layout["warning"].update(warning_panel)
+            layout["warning"].size = 9      # 경고 영역 확보
+            layout["warning"].visible = True
+        else:
+            layout["warning"].size = 0
+            layout["warning"].visible = False
 
     _refresh()  # 초기 렌더링
 
@@ -2348,13 +3561,13 @@ async def run_replay(log_path: Path, session_id: str = "replay",
 
 ### 7-8. 입출력 계약 (요약)
 
-| 호출                                               | 입력               | 출력                   | 부작용           |
-| -------------------------------------------------- | ------------------ | ---------------------- | ---------------- |
-| `run_tui(session_id)`                              | `str`              | (반환 없음, 무한 루프) | 터미널 화면 갱신 |
-| `run_replay(log_path, session_id, speed)`          | `Path, str, float` | (반환 없음)            | 터미널 화면 갱신 |
-| `TUIState.apply(event)`                            | `Event`            | `None` (in-place)      | state 갱신       |
-| `_render_header / _left / _right / _footer(state)` | `TUIState`         | `Panel`                | 없음 (순수)      |
-| `_format_payload(kind, payload)`                   | `str, dict`        | `str`                  | 없음 (순수)      |
+| 호출 | 입력 | 출력 | 부작용 |
+| --- | --- | --- | --- |
+| `run_tui(session_id)` | `str` | (반환 없음, 무한 루프) | 터미널 화면 갱신 |
+| `run_replay(log_path, session_id, speed)` | `Path, str, float` | (반환 없음) | 터미널 화면 갱신 |
+| `TUIState.apply(event)` | `Event` | `None` (in-place) | state 갱신 |
+| `_render_header / _left / _right / _footer(state)` | `TUIState` | `Panel` | 없음 (순수) |
+| `_format_payload(kind, payload)` | `str, dict` | `str` | 없음 (순수) |
 
 ### 7-9. 테스트
 
@@ -2496,13 +3709,97 @@ class TestFormatPayload:
 
     def test_unknown_kind_returns_empty(self):
         assert _format_payload("never_heard_of_this", {}) == ""
+
+
+class TestCacheStats:
+    """캐시 hit/miss 카운터 테스트."""
+
+    def test_cache_hit_increments_counter(self):
+        state = TUIState()
+        state.apply(Event(kind="cache_hit",
+                          payload={"request_id": "r1", "hash": "abc12345"}))
+        assert state.cache_hits == 1
+        assert state.cache_misses == 0
+
+    def test_cache_miss_increments_counter(self):
+        state = TUIState()
+        state.apply(Event(kind="cache_miss",
+                          payload={"request_id": "r1", "hash": "abc12345"}))
+        assert state.cache_hits == 0
+        assert state.cache_misses == 1
+
+    def test_hit_rate_calculation(self):
+        state = TUIState()
+        for _ in range(8):
+            state.apply(Event(kind="cache_hit",
+                              payload={"request_id": "r", "hash": "x"}))
+        for _ in range(2):
+            state.apply(Event(kind="cache_miss",
+                              payload={"request_id": "r", "hash": "y"}))
+        assert state.cache_hit_rate == pytest.approx(0.8)
+
+    def test_hit_rate_zero_when_no_events(self):
+        state = TUIState()
+        assert state.cache_hit_rate == 0.0
+
+
+class TestServerToolWarning:
+    """server_tool_warning 이벤트 처리."""
+
+    def test_warning_stored(self):
+        state = TUIState()
+        state.apply(Event(kind="server_tool_warning", payload={
+            "request_id": "r1",
+            "severity": "critical",
+            "tools": ["web_search", "code_execution"],
+            "types": ["AWS_ACCESS_KEY"],
+            "message": "시크릿류가 server tool과 함께...",
+        }))
+
+        assert state.last_server_tool_warning is not None
+        w = state.last_server_tool_warning
+        assert w["severity"] == "critical"
+        assert "web_search" in w["tools"]
+        assert "AWS_ACCESS_KEY" in w["types"]
+
+    def test_warning_overwrites_previous(self):
+        """새 경고 들어오면 기존 경고 덮어씀."""
+        state = TUIState()
+        state.apply(Event(kind="server_tool_warning", payload={
+            "request_id": "r1", "severity": "warning",
+            "tools": ["web_search"], "types": ["KR_NAME"], "message": "..."}))
+        state.apply(Event(kind="server_tool_warning", payload={
+            "request_id": "r2", "severity": "critical",
+            "tools": ["code_execution"], "types": ["AWS_ACCESS_KEY"],
+            "message": "..."}))
+
+        w = state.last_server_tool_warning
+        assert w["severity"] == "critical"
+        assert w["request_id"] == "r2"
+
+    def test_render_returns_none_when_no_warning(self):
+        from agentguard.tui import _render_server_tool_warning
+        state = TUIState()
+        assert _render_server_tool_warning(state) is None
+
+    def test_render_returns_panel_when_warning(self):
+        from agentguard.tui import _render_server_tool_warning
+        state = TUIState()
+        state.apply(Event(kind="server_tool_warning", payload={
+            "request_id": "r1", "severity": "critical",
+            "tools": ["web_search"], "types": ["AWS_ACCESS_KEY"],
+            "message": "test message"}))
+        panel = _render_server_tool_warning(state)
+        assert panel is not None
+        # severity가 critical이면 빨강 border
+        assert "red" in str(panel.border_style).lower()
 ```
 
 ### 7-10. Phase별 산출물
 
 - **Phase 1 (~11:00)**: `run_tui()` 더미 실행 가능. `Event` 1개를 `consume()`해서 stdout으로 출력만 해도 OK. `TUIState` 골격 + `apply()`의 카운터 처리 5종(`request_start`, `detection`, `tokenize`, `request_done`, `error`).
-- **Phase 2 (~13:00)**: `_render_header` + `_render_footer` 동작. 좌우 분할은 빈 패널. 다른 모듈에서 emit한 이벤트가 헤더 통계로 반영되어야 함 (통합 검증).
-- **Phase 3 (~15:30)**: `_render_left` / `_render_right` — `text_pair` 이벤트로 좌우 분할 표시. 평문 그대로(diff 하이라이트 X).
+- **Phase 2 (~13:00)**: `_render_header` + `_render_footer` 동작. 좌우 분할은 빈 패널. 다른 모듈에서 emit한 이벤트가 헤더 통계로 반영되어야 함 (통합 검증). **+ 캐시 통계 (`cache_hit/miss`) 헤더 표시**.
+- **Phase 3 (~15:30)**: `_render_left` / `_render_right` — `text_pair` 이벤트로 좌우 분할 표시. 평문 그대로(diff 하이라이트 X). **+ `_render_server_tool_warning` 패널 동적 표시 (`server_tool_warning` 이벤트 → severity별 색상)**.
 - **Phase 4 (~17:00)**: 시간 남으면 (a) `difflib.SequenceMatcher` 기반 diff 하이라이트, (b) `run_replay` 데모 리플레이 모드, (c) 시각적 다듬기. 우선순위 (a) > (b) > (c).
 
 ---
@@ -2514,7 +3811,6 @@ class TestFormatPayload:
 Phase 1 (09:15 ~ 11:00) 동안 **Module A 담당자가 B/C 완성을 안 기다리고** 독립 개발할 수 있게 하는 가짜 모듈. 11:00 체크포인트에서 A가 mocks를 import해서 1회 왕복 성공시키는 것이 마지노선 (ARCHITECTURE.md §11-2).
 
 Phase 2 시작(11:30) 시점에 A는 import 경로를 진짜 모듈로 교체:
-
 ```python
 # Phase 1: from agentguard.mocks import detection_mock as detection
 # Phase 2: from agentguard import detection
@@ -2529,10 +3825,12 @@ Phase 2 시작(11:30) 시점에 A는 import 경로를 진짜 모듈로 교체:
 """
 Phase 1 전용 detection mock. AWS_ACCESS_KEY + KR_PHONE 2종만 동작.
 
-진짜 detection.py와 시그니처 동일:
+진짜 detection.py와 시그니처 동일 (batch + 단일 wrapper):
+    detect_batch(texts: list[str], session_id: str) -> dict
     detect(text: str) -> list[dict]
 """
 from __future__ import annotations
+import hashlib
 import re
 
 from agentguard import types as T
@@ -2542,8 +3840,27 @@ _AWS_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _PHONE_RE = re.compile(r"\b01[016789][- ]?\d{3,4}[- ]?\d{4}\b")
 
 
+def detect_batch(texts: list[str], session_id: str) -> dict:
+    """주 인터페이스. detect_batch와 시그니처 동일."""
+    results: dict[str, dict] = {}
+    for text in texts:
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        detections = _detect_one(text)
+        results[h] = {
+            "text_preview": text[:50] + ("..." if len(text) > 50 else ""),
+            "detections": detections,
+        }
+    return {"session_id": session_id, "results": results}
+
+
 def detect(text: str) -> list[dict]:
-    """진짜 detect()와 시그니처 동일. AWS/PHONE만 탐지."""
+    """단일 호출 wrapper."""
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return detect_batch([text], "")["results"][h]["detections"]
+
+
+def _detect_one(text: str) -> list[dict]:
+    """단일 텍스트에 AWS/PHONE만 탐지."""
     out: list[dict] = []
     for m in _AWS_RE.finditer(text):
         out.append({
@@ -2571,50 +3888,71 @@ def detect(text: str) -> list[dict]:
 """
 Phase 1 전용 tokenizer mock. 단순 카운터 기반 가짜.
 
-진짜 tokenizer.py와 시그니처 동일:
+진짜 tokenizer.py와 시그니처 동일 (batch + 단일 호출 wrapper):
+    tokenize_batch(items: list[dict], session_id: str) -> list[dict]
+    restore_batch(fakes: list[str], session_id: str) -> list[dict]
+    restore_all_in_session(session_id: str) -> list[dict]
     tokenize(value: str, type_: str, session_id: str) -> str
-    restore(text: str, session_id: str) -> str
 """
 from __future__ import annotations
 
 
-# 단순 in-memory 매핑 (session_id → {real: fake})
-_real_to_fake: dict[str, dict[str, str]] = {}
-_fake_to_real: dict[str, dict[str, str]] = {}
+# 단순 in-memory 매핑 (SQLite 대용)
+# session_id → list of {fake, real, type_}
+_mappings: dict[str, list[dict]] = {}
+# 빠른 조회: (session_id, real, type_) → fake
+_real_index: dict[tuple[str, str, str], str] = {}
 _counters: dict[str, int] = {}
 
 
-def tokenize(value: str, type_: str, session_id: str) -> str:
-    """단순 카운터 가짜. format-preserving은 안 함 (Phase 1 흐름 검증용)."""
-    sess_real = _real_to_fake.setdefault(session_id, {})
-    sess_fake = _fake_to_real.setdefault(session_id, {})
+def tokenize_batch(items: list[dict], session_id: str) -> list[dict]:
+    """진짜 → 가짜 batch (Phase 1용 단순 카운터)."""
+    out: list[dict] = []
+    rows = _mappings.setdefault(session_id, [])
 
-    # 재사용
-    if value in sess_real:
-        return sess_real[value]
+    for item in items:
+        value = item["value"]
+        type_ = item["type_"]
 
-    # 새 가짜 생성 (단순)
-    n = _counters.get(session_id, 0)
-    _counters[session_id] = n + 1
-    fake = f"FAKE_{type_}_{n:04d}"
+        # 재사용
+        existing = _real_index.get((session_id, value, type_))
+        if existing is not None:
+            out.append({"value": value, "type_": type_, "fake": existing})
+            continue
 
-    sess_real[value] = fake
-    sess_fake[fake] = value
-    return fake
+        # 새 가짜 (format-preserving X — Phase 1 흐름 검증용)
+        n = _counters.get(session_id, 0)
+        _counters[session_id] = n + 1
+        fake = f"FAKE_{type_}_{n:04d}"
 
+        rows.append({"fake": fake, "real": value, "type_": type_})
+        _real_index[(session_id, value, type_)] = fake
+        out.append({"value": value, "type_": type_, "fake": fake})
 
-def restore(text: str, session_id: str) -> str:
-    """가짜 → 진짜 복원."""
-    sess_fake = _fake_to_real.get(session_id, {})
-    out = text
-    for fake, real in sorted(sess_fake.items(), key=lambda kv: -len(kv[0])):
-        out = out.replace(fake, real)
     return out
 
 
+def restore_batch(fakes: list[str], session_id: str) -> list[dict]:
+    """가짜 → 진짜 batch lookup."""
+    rows = _mappings.get(session_id, [])
+    fake_set = set(fakes)
+    return [r for r in rows if r["fake"] in fake_set]
+
+
+def restore_all_in_session(session_id: str) -> list[dict]:
+    """세션의 모든 매핑."""
+    return list(_mappings.get(session_id, []))
+
+
+def tokenize(value: str, type_: str, session_id: str) -> str:
+    """단일 호출 wrapper."""
+    return tokenize_batch([{"value": value, "type_": type_}], session_id)[0]["fake"]
+
+
 def clear_session(session_id: str) -> None:
-    _real_to_fake.pop(session_id, None)
-    _fake_to_real.pop(session_id, None)
+    rows = _mappings.pop(session_id, [])
+    for r in rows:
+        _real_index.pop((session_id, r["real"], r["type_"]), None)
     _counters.pop(session_id, None)
 ```
 
@@ -2643,14 +3981,12 @@ from agentguard import tokenizer
 ```
 
 **검증 방법**:
-
 - Phase 2 첫 머지 직후 `python -c "from agentguard import detection, tokenizer"` 실행해서 import 에러 없는지 확인
 - mocks/는 실패 시 즉시 되돌릴 수 있는 보험으로 보존 (해커톤 끝까지 삭제하지 않음)
 
 ### 8-6. 왜 mock인가 (vs `if MOCK_MODE:` 분기)
 
 분기보다 별도 모듈이 나은 이유:
-
 - **명시성**: import 경로 1줄만 보면 진짜인지 가짜인지 명확
 - **격리**: mock 코드가 진짜 모듈을 오염시키지 않음
 - **삭제 용이**: Phase 4 정리 단계에서 mocks/ 폴더 통째로 삭제 가능 (또는 그대로 둠)
@@ -2806,20 +4142,32 @@ if __name__ == "__main__":
 
 ## 10. 모듈 간 통합 인터페이스 — 한 번에 보기
 
-| 호출                                | from → to                           | 시그니처                               |
-| ----------------------------------- | ----------------------------------- | -------------------------------------- |
-| `detect(text)`                      | module_a/pipeline.py → detection.py | `(str) → list[dict]`                   |
-| `tokenize(value, type, session_id)` | module_a/pipeline.py → tokenizer.py | `(str, str, str) → str`                |
-| `restore(text, session_id)`         | module_a/pipeline.py → tokenizer.py | `(str, str) → str`                     |
-| `clear_session(session_id)`         | main.py → tokenizer.py              | `(str) → None`                         |
-| `identify_api(request)`             | pipeline.py → api_parser.py         | `(http.Request) → str \| None`         |
-| `extract_request_texts(body, api)`  | pipeline.py → api_parser.py         | `(dict, str) → list[tuple[path, str]]` |
-| `extract_response_texts(body, api)` | pipeline.py → api_parser.py         | `(dict, str) → list[tuple[path, str]]` |
-| `set_by_path(body, path, value)`    | pipeline.py → api_parser.py         | `(dict, list, str) → None` (in-place)  |
-| `emit(kind, **payload)`             | A/B/C → events.py                   | `(str, **dict) → None`                 |
-| `consume()`                         | tui.py → events.py                  | `() → Event` (async)                   |
+### 10-0. 핵심 인터페이스
 
-### 10-1. 통합 시나리오 (Phase 2 ~ 3)
+| 호출 | from → to | 시그니처 |
+| --- | --- | --- |
+| `detect_batch(texts, sid)` | module_a/pipeline.py → detection.py | `(list[str], str) → dict` |
+| `detect(text)` | (호환 wrapper) | `(str) → list[dict]` |
+| `tokenize_batch(items, sid)` | module_a/pipeline.py → tokenizer.py | `(list[dict], str) → list[dict]` |
+| `restore_batch(fakes, sid)` | module_a/pipeline.py → tokenizer.py | `(list[str], str) → list[dict]` |
+| `restore_all_in_session(sid)` | module_a/pipeline.py → tokenizer.py | `(str) → list[dict]` |
+| `tokenize(value, type_, sid)` | (호환 wrapper) | `(str, str, str) → str` |
+| `clear_session(sid)` | main.py → tokenizer.py, turn_cache.py | `(str) → None` |
+| **`turn_cache.hash_text(text)`** | A/B 양쪽 사용 가능 | `(str) → str (sha256 hex)` |
+| **`turn_cache.get(sid, hash)`** | pipeline.py → turn_cache.py | `(str, str) → str \| None` |
+| **`turn_cache.put(sid, hash, transformed)`** | pipeline.py → turn_cache.py | `(str, str, str) → None` |
+| **`turn_cache.stats(sid)`** | tui.py → turn_cache.py | `(str) → dict` |
+| **`policy.find_server_tools(body)`** | pipeline.py → policy.py | `(dict) → list[str]` |
+| **`policy.check_and_warn(body, types, request_id)`** | pipeline.py → policy.py | `(dict, set[str], str) → None` (emit만) |
+| **`policy.get_classification_summary()`** | tui.py → policy.py | `() → dict` |
+| `identify_api(request)` | pipeline.py → api_parser.py | `(http.Request) → str \| None` |
+| `extract_request_texts(body, api)` | pipeline.py → api_parser.py | `(dict, str) → list[tuple[path, str]]` |
+| `extract_response_texts(body, api)` | pipeline.py → api_parser.py | `(dict, str) → list[tuple[path, str]]` |
+| `set_by_path(body, path, value)` | pipeline.py → api_parser.py | `(dict, list, str) → None` (in-place) |
+| `emit(kind, **payload)` | A/B/C → events.py | `(str, **dict) → None` |
+| `consume()` | tui.py → events.py | `() → Event` (async) |
+
+### 10-1. 통합 시나리오 (1턴 — 캐시 miss)
 
 ```
 1. 사용자: agentguard run -- claude code "AKIAIOSFODNN7EXAMPLE 키 사용"
@@ -2828,31 +4176,117 @@ if __name__ == "__main__":
 4. ProxyCore.request(flow) → pipeline.process_request:
    - identify_api → "anthropic"
    - body = json.loads(flow.request.content)
-   - body["stream"] = False  ← 방식 D 핵심
-   - extract_request_texts(body, "anthropic")
-     → [(["messages", 0, "content"], "AKIAIOSFODNN7EXAMPLE 키 사용")]
-   - detect(text)
-     → [{"type": "AWS_ACCESS_KEY", "value": "AKIA...", "start": 0, "end": 20, "confidence": 0.99}]
-   - 뒤에서부터 치환:
-       fake = tokenize("AKIA...", "AWS_ACCESS_KEY", session_id)
-            → "AKIAFAKE12345ABCDEFG"
-       masked = "AKIAFAKE12345ABCDEFG 키 사용"
+   - body["stream"] = False  ← 방식 D
+   - extract_request_texts → [(path, "AKIAIOSFODNN7EXAMPLE 키 사용")]
+   - 캐시 조회:
+       h = turn_cache.hash_text(text)
+       turn_cache.get(sid, h) → None  ← MISS
+       emit("cache_miss")
+   - detect_batch([text], sid)
+       → {"results": {h: {"detections": [{type, value, start, end}]}}}
+   - items = [{"value": "AKIAIOS...", "type_": "AWS_ACCESS_KEY"}]
+   - tokenize_batch(items, sid) → [{"fake": "AKIAFAKE..."}]
+   - 뒤에서부터 슬라이싱 → masked = "AKIAFAKE12345ABCDEFG 키 사용"
+   - turn_cache.put(sid, h, masked)  ← 다음 턴을 위해 저장
    - set_by_path(body, path, masked)
    - flow.request.content = json.dumps(body)
 5. mitmproxy → Anthropic: stream:false로 변조된 요청
-6. Anthropic → mitmproxy: 일반 JSON 응답 (Content-Type: application/json)
-   {"content": [{"type": "text", "text": "AKIAFAKE12345ABCDEFG으로 배포..."}]}
+6. Anthropic → mitmproxy: JSON 응답 (Content-Type: application/json)
 7. ProxyCore.response(flow) → pipeline.process_response:
    - body = json.loads(flow.response.content)
-   - extract_response_texts(body, "anthropic")
-     → [(["content", 0, "text"], "AKIAFAKE12345ABCDEFG으로 배포...")]
-   - real_text = restore(fake_text, session_id)
-              → "AKIAIOSFODNN7EXAMPLE으로 배포..."
-   - set_by_path(body, path, real_text)
-   - flow.response.content = json.dumps(body)
+   - extract_response_texts → [(path, "AKIAFAKE...로 배포...")]
+   - rows = tokenizer.restore_all_in_session(sid)  ← SQLite SELECT 1번
+   - 길이 내림차순으로 정확/퍼지 매칭 → "AKIAIOSF...로 배포..."
+   - set_by_path(body, path, restored)
 8. mitmproxy → claude code: 복원된 JSON 응답
-9. claude code: 화면 출력 (한 번에 도착, stream X)
-10. tui.py: emit 이벤트 실시간 표시
+9. claude code: 화면 출력
+10. tui.py: cache_miss → tokenize → request_done 이벤트 표시
+```
+
+### 10-2. 통합 시나리오 (2턴 이후 — 캐시 hit)
+
+```
+[2턴 시점] messages = [user1, assistant1, user2_NEW]
+
+ProxyCore.request(flow) → pipeline.process_request:
+  texts = [user1.content, assistant1.content, user2_NEW.content]
+
+  for i, (path, text) in enumerate(texts):
+      h = turn_cache.hash_text(text)
+      cached = turn_cache.get(sid, h)
+      if cached:
+          path_to_masked[i] = cached  ← 즉시 반환 (B/C 호출 X)
+          emit("cache_hit")
+      else:
+          miss_indices += [i]
+          miss_texts += [text]
+
+  # MISS만 batch:
+  detect_result = detect_batch(miss_texts, sid)  # 1개 텍스트만
+  items = ...
+  tokenize_batch(items, sid)  # SQLite 인덱스로 user2 새 매핑만 INSERT
+  # masked 생성 + cache.put
+
+  # 모두 set_by_path
+  → 2턴 처리에 새 메시지 1개만 detect/tokenize. 9배 빠름.
+
+TUI 표시:
+  Cache stats: 2 hits / 1 miss = 67%
+  3턴: 4 hits / 1 miss = 80%
+  10턴: 18 hits / 1 miss = 95%
+```
+
+### 10-3. 통합 시나리오 (Server tool + 민감정보 — 품질 경고)
+
+```
+사용자: claude code에 "AKIA로 김민수 정보 찾아줘 + S3 권한 확인"
+       (claude code가 web_search + code_execution 둘 다 등록해서 요청)
+
+ProxyCore.request(flow) → pipeline.process_request:
+  body["tools"] = [
+    {"type": "web_search_20260209", "name": "web_search"},
+    {"type": "code_execution_20250825", "name": "code_execution"},
+    {"type": "bash_20250124", "name": "bash"},  # client tool — 무시
+  ]
+  texts = [user_message]
+
+  # 캐시 miss → detect_batch
+  detect_result["results"][hash] = {
+    "detections": [
+      {"type": "AWS_ACCESS_KEY", "value": "AKIAIOSFODNN7EXAMPLE", ...},
+      {"type": "KR_NAME", "value": "김민수", ...},
+    ]
+  }
+  detected_types = {"AWS_ACCESS_KEY", "KR_NAME"}
+
+  # ★ policy.check_and_warn 호출
+  server_tools = policy.find_server_tools(body)
+  → ["web_search", "code_execution"]  # bash는 client tool이라 빠짐
+
+  AWS_ACCESS_KEY ∈ HARD_TYPES → severity = "critical"
+  emit("server_tool_warning",
+       request_id="req_001",
+       severity="critical",
+       tools=["web_search", "code_execution"],
+       types=["AWS_ACCESS_KEY", "KR_NAME"],
+       message="시크릿류(AWS_ACCESS_KEY)가 server tool(web_search, code_execution)과
+                함께 사용됩니다. 마스킹된 가짜 데이터로 도구가 실행되어 결과가
+                부정확할 수 있습니다.")
+
+  # 차단 안 함 — 정상 흐름 계속
+  tokenize_batch → 가짜 생성
+  set_by_path → JSON 재조립
+  → Anthropic으로 변조된 요청 전송 (가짜 키, 가짜 이름)
+
+TUI 표시:
+  ┌─ ⚠ Server Tool 품질 경고 (critical) ──────────────────┐
+  │ tools: web_search, code_execution                     │
+  │ types: AWS_ACCESS_KEY, KR_NAME                        │
+  │ 마스킹된 데이터로 도구가 실행됩니다.                   │
+  │ 결과 정확도 검증 권장.                                 │
+  │                                                        │
+  │ (보안 경고 아님 — 진짜 데이터는 외부로 나가지 않음)    │
+  └────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -2888,7 +4322,6 @@ agentguard = "main:main"
 ```
 
 `uv add` 명령으로 동일 결과:
-
 ```bash
 uv add mitmproxy presidio-analyzer presidio-anonymizer faker rich
 uv add --dev pytest ruff
@@ -2906,7 +4339,7 @@ uv add --dev pytest ruff
 - `tests/test_tokenizer.py`: format 보존, 결정성, RRN/BRN 체크섬, 라운드 트립, 세션 격리
 - `tests/test_pipeline.py`: mock flow로 stream=false 강제, AWS 키 치환 라운드 트립
 - `tests/test_api_parser.py`: Anthropic 요청/응답 텍스트 추출, set_by_path
-- `tests/test_tui.py`: TUIState.apply, \_format_payload (순수 함수)
+- `tests/test_tui.py`: TUIState.apply, _format_payload (순수 함수)
 
 ### 12-2. 통합 테스트
 
@@ -2930,34 +4363,79 @@ uv add --dev pytest ruff
 
 각 담당자가 11:00까지 반드시 완성해야 하는 최소 결과물:
 
-| 모듈     | Phase 1 산출물                                                                                                                                               |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **A**    | `addon.py` + `pipeline.py` + `api_parser.py` 동작. `agentguard.mocks` import해서 1회 왕복 성공 (claude code → 프록시 → Anthropic). stream=false 강제 검증됨. |
-| **B**    | `detect(text) → list[dict]` 시그니처 + AWS_ACCESS_KEY + KR_PHONE + KR_NAME + KR_RRN 4가지 동작.                                                              |
-| **C**    | `tokenize(value, type, session_id) → str`, `restore(text, session_id) → str` 시그니처 + AWS_ACCESS_KEY + KR_NAME 2가지 동작. in-memory dict.                 |
-| **D**    | `run_tui()` 더미 — 이벤트 1개라도 받아서 화면에 출력. TUIState 카운터 5종 처리.                                                                              |
-| **공통** | `types.py` (문자열 상수), `events.py` (emit/consume), `mocks/` 완성. 모든 모듈이 import 가능.                                                                |
+| 모듈 | Phase 1 산출물 |
+| --- | --- |
+| **A** | `addon.py` + `pipeline.py` + `api_parser.py` 동작. `agentguard.mocks` import해서 1회 왕복 성공 (claude code → 프록시 → Anthropic). `stream=false` 강제 + `turn_cache` 통합 + `tool_result/tool_use` 추출 + **`policy.check_and_warn` 호출** 검증됨. |
+| **B** | `detect_batch(texts, sid) → dict` 시그니처 + AWS_ACCESS_KEY + KR_PHONE + KR_NAME + KR_RRN 4가지 동작. `detect()` 단일 wrapper도 노출. |
+| **C** | `tokenize_batch(items, sid) → list[dict]`, `restore_batch(fakes, sid) → list[dict]`, `restore_all_in_session(sid)` 시그니처 + AWS_ACCESS_KEY + KR_NAME 2가지 동작. SQLite `:memory:` 초기화. |
+| **D** | `run_tui()` 더미 — 이벤트 1개라도 받아서 화면에 출력. TUIState 카운터 + cache hit/miss 통계 + **server_tool_warning 패널 골격** 처리. |
+| **공통** | `types.py` (문자열 상수), `events.py` (emit/consume), **`turn_cache.py` (LRU + sha256)**, **`policy.py` (find_server_tools + check_and_warn)**, `mocks/` 완성. 모든 모듈이 import 가능. |
 
 ---
 
 ## 14. 흔한 실수 방지
 
-| 함정                                                      | 대응                                                                                  |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `types.py` 변경 후 다른 모듈에 안 알림                    | 변경 시 Slack/회의에 즉시 공유                                                        |
-| Detection dict의 키 누락/오타 (`"start"` vs `"begin"` 등) | `agentguard.types`의 5-key 계약 준수, 항상 import한 상수로 비교                       |
-| 인덱스 변환 시 (앞에서 → 뒤로 자르기)                     | pipeline.py에서 detection들을 **반드시 뒤에서부터** 치환 (인덱스 깨짐 방지)           |
-| Detection dict에서 attr 접근 시도 (`d.start`)             | dict이므로 `d["start"]` 만 가능                                                       |
-| `body["stream"] = False` 변경을 까먹음                    | pipeline.py 시작부에 무조건 박아두기                                                  |
-| body 변조 후 `flow.request.content` 갱신 누락             | `json.dumps(body, ensure_ascii=False).encode("utf-8")` 까지 해야 반영됨               |
-| `ensure_ascii=True` (기본값)로 한국어 escape              | 반드시 `ensure_ascii=False`                                                           |
-| 실제 Anthropic API 호출이 데모 중 실패                    | Phase 4에서 mock 응답 fallback 준비                                                   |
-| Faker `ko_KR` 이름이 너무 자주 같은 이름 나옴             | 시드를 충분히 큰 정수로 (`_deterministic_seed`는 64bit)                               |
-| 정규식이 본문 전체에서 매칭 안 됨                         | `re.MULTILINE`, `re.DOTALL` 적절히 사용                                               |
-| 퍼지 매칭이 짧은 fake에 false positive                    | `len(fake) < 6`이면 정확 매칭만 (tokenizer.py에 이미 반영)                            |
-| RRN 합성 시 mm를 1~12로 만들어 진짜와 충돌                | mm는 13~19만 사용 (`_fake_korean_rrn`에 강제)                                         |
-| Mock B/C 사용 후 진짜 import 교체 안 함                   | Phase 2 시작 시 `agentguard.mocks` import → `agentguard.detection`/`tokenizer`로 교체 |
-| TUI에서 평문 real을 다른 데로 흘림                        | `text_pair` 이벤트 외에는 평문 노출 금지 (events.py §3-1 프라이버시 규칙)             |
+### 14-1. 인터페이스/타입 함정
+
+| 함정 | 대응 |
+| --- | --- |
+| `types.py` 변경 후 다른 모듈에 안 알림 | 변경 시 Slack/회의에 즉시 공유 |
+| Detection dict의 키 누락/오타 (`"start"` vs `"begin"` 등) | `agentguard.types`의 5-key 계약 준수, 항상 import한 상수로 비교 |
+| Detection dict에서 attr 접근 시도 (`d.start`) | dict이므로 `d["start"]` 만 가능 |
+| `tokenize_batch` 입력에 `type` (Python 키워드) 사용 | 키 이름은 반드시 `type_` (밑줄 suffix). 출력도 `type_`으로 옴 |
+| `tokenize_batch` 입력 순서 ≠ 출력 순서 가정 | C 구현이 입력 순서를 보존한다는 계약 — 의존해도 됨 |
+| `restore_batch`에 매핑 없는 fake 넣고 결과 길이 동일 가정 | 매핑 없는 건 결과에서 **빠짐**. 입력 길이 ≥ 출력 길이 |
+
+### 14-2. pipeline.py 함정
+
+| 함정 | 대응 |
+| --- | --- |
+| 인덱스 변환 시 (앞에서 → 뒤로 자르기) | detection들을 **반드시 뒤에서부터** 치환 (인덱스 깨짐 방지) |
+| `body["stream"] = False` 변경을 까먹음 | pipeline.py 시작부에 무조건 박아두기 |
+| body 변조 후 `flow.request.content` 갱신 누락 | `json.dumps(body, ensure_ascii=False).encode("utf-8")` 까지 해야 반영됨 |
+| `ensure_ascii=True` (기본값)로 한국어 escape | 반드시 `ensure_ascii=False` |
+| 실제 Anthropic API 호출이 데모 중 실패 | Phase 4에서 mock 응답 fallback 준비 |
+| **`tool_result` / `tool_use` 추출 누락** | claude code의 .env 파일 읽기 결과는 `tool_result.content`에 들어옴. 이걸 빠뜨리면 시나리오 A 데모 자체가 무용지물 (§4-5 참고) |
+| `tool_use.input`의 비-string 값 처리 시도 | `int`, `bool`, `dict` 값은 무시. 오직 `isinstance(v, str)` 만 추출 (api_parser.py에 이미 반영) |
+| messages 배열이 비어있는 첫 요청 | `body.get("messages", [])`로 안전 처리 |
+
+### 14-3. ★ 캐시 관련 함정
+
+| 함정 | 대응 |
+| --- | --- |
+| **A와 B가 다른 hash 함수 사용** | 양쪽 모두 `hashlib.sha256(text.encode("utf-8")).hexdigest()` — `turn_cache.hash_text()`와 동일. B는 detection에서, A는 pipeline에서 독립 사용해도 결과 항상 같음 |
+| **`turn_cache.put` 누락** | miss 처리 후 반드시 `put` 호출. 안 하면 다음 턴에 또 miss → 캐시가 무용지물. **체크리스트**: `process_request`에서 detect→tokenize→masked 만든 다음 `turn_cache.put` 호출하는지 확인 |
+| **캐시 hit 시 `set_by_path` 호출 누락** | hit이면 B/C 안 거치지만 **JSON 재조립은 여전히 필요**. cached 값을 `path_to_masked[i]`에 저장하고 마지막에 `set_by_path` |
+| **캐시에 원본 저장 시도** | `turn_cache.put(sid, h, original_text)` ❌. 반드시 `transformed`(가짜로 치환된 텍스트). 보안 + 캐시 의미 모두 깨짐 |
+| **응답 처리에 캐시 사용 시도** | 응답은 매번 새 LLM 생성이라 hit률 0%. `process_response`에서는 `turn_cache.get` 호출 안 함 — `tokenizer.restore_all_in_session` 만 사용 |
+| **캐시 hit인데 cache_hit 이벤트 emit 누락** | TUI 통계가 안 올라감 → 데모에서 캐시 효과가 안 보임. hit/miss 분기에서 양쪽 모두 emit 필수 |
+| **세션 종료 시 `turn_cache.clear` 안 함** | main.py의 cleanup 단계에서 `turn_cache.clear(sid)` + `tokenizer.clear_session(sid)` 둘 다 호출 |
+| **LRU 임계값 1000을 멀티세션 합산으로 오해** | `MAX_PER_SESSION = 1000`은 **세션당** 최대값. 동시 세션 N개면 총 1000×N. OK |
+| **SQLite `:memory:` 동시성 에러** | `check_same_thread=False` + `threading.Lock` 모두 필수. 둘 중 하나만 빠지면 multi-thread 환경에서 segfault 가능 |
+
+### 14-4. ★ Server Tool 정책 함정
+
+| 함정 | 대응 |
+| --- | --- |
+| **server_tool_warning을 보안 경고로 표현** | 메시지/로그/UI 어디에도 "유출 차단됨", "보안 위험" 같은 표현 금지. **이 경고는 품질 경고**다 — 마스킹이 이미 유출을 방지했고, 이건 "가짜 데이터로 도구가 돌아 결과 부정확할 수 있음"을 알리는 것. 보안 경고와 혼동 시 발표 메시지 전체가 무너진다 |
+| **차단 코드 추가 시도** | `flow.response = http.Response.make(451, ...)` 같은 차단 코드 절대 추가 금지. 차단의 추가 보안 가치는 0 (마스킹이 이미 보호), 단점은 컨텍스트 오염뿐. ARCHITECTURE.md §3-8에서 명시적으로 기각된 옵션 |
+| **`body["tools"]` 배열 변조 시도** | server tool을 tools 배열에서 제거하려는 시도 금지. multi-turn에서 `tool_use` 블록(이미 history에 있음)과 `tools` 배열 불일치로 Anthropic API가 400 에러 반환 |
+| **client tool과 server tool 혼동** | `bash`, `text_editor`, `computer_use`는 **client tool** — claude code가 사용자 머신에서 실행. WATCHED_SERVER_TOOLS에 포함시키면 안 됨. 결과는 다음 요청 `tool_result`로 들어와 우리가 마스킹하므로 추가 처리 불필요 |
+| **분류를 실행 중에 변경 시도** | `policy.HARD_TYPES`, `policy.WARN_TYPES`는 시작 시 환경변수로 1회 결정 후 **frozenset으로 고정**. 실행 중 변경 시 차등 분류의 일관성 깨짐 (1턴 critical, 2턴 warning 같은 혼란) |
+| **Anthropic tool 형식 변경에 취약** | `find_server_tools`는 `name` 필드 우선, `type` prefix를 fallback으로 매칭. Anthropic이 새 버전 (예: `web_search_20270101`)을 내놓아도 prefix 매칭으로 자동 인식. 단 새 server tool 종류가 추가되면 `WATCHED_SERVER_TOOLS`에 수동 추가 필요 |
+| **경고 emit이 빈 detected_types에서 발생** | `policy.check_and_warn`은 `detected_types`가 비어있으면 즉시 return. 캐시 hit만 있는 요청은 `detected_types`가 비어있을 수 있음 — 정상 동작. 새로 탐지된 민감정보가 없으면 경고도 없음 |
+
+### 14-5. 기타
+
+| 함정 | 대응 |
+| --- | --- |
+| Faker `ko_KR` 이름이 너무 자주 같은 이름 나옴 | 시드를 충분히 큰 정수로 (`_deterministic_seed`는 64bit) |
+| 정규식이 본문 전체에서 매칭 안 됨 | `re.MULTILINE`, `re.DOTALL` 적절히 사용 |
+| 퍼지 매칭이 짧은 fake에 false positive | `len(fake) < 6`이면 정확 매칭만 (pipeline.py `_restore_text`에 반영) |
+| RRN 합성 시 mm를 1~12로 만들어 진짜와 충돌 | mm는 13~19만 사용 (`_fake_korean_rrn`에 강제) |
+| Mock B/C 사용 후 진짜 import 교체 안 함 | Phase 2 시작 시 `agentguard.mocks` import → `agentguard.detection`/`tokenizer`로 교체 |
+| 멀티턴 처리 시 동일 진짜 → 다른 가짜 생성 | tokenizer는 결정적 시드 + SQLite idx_real로 자동 재사용. 단 `session_id`가 매 요청에 동일하게 전달되는지 확인 |
+| TUI에서 평문 real을 다른 데로 흘림 | `text_pair` 이벤트 외에는 평문 노출 금지 (events.py §3-1 프라이버시 규칙) |
 
 ---
 
@@ -2989,6 +4467,6 @@ uv add --dev pytest ruff
 
 ## 16. 작성/수정 이력
 
-| 날짜       | 변경      |
-| ---------- | --------- |
+| 날짜 | 변경 |
+| --- | --- |
 | 2026-04-26 | 초안 작성 |
