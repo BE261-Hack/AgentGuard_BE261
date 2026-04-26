@@ -305,6 +305,11 @@ def get_session_mappings(session_id: str) -> list[dict]:
     ]
 
 
+def restore_all_in_session(session_id: str) -> list[dict]:
+    """pipeline._restore_text용 — 세션 전체 fake→real 매핑 반환."""
+    return get_session_mappings(session_id)
+
+
 def debug_dump() -> None:
     """현재 DB 전체를 콘솔에 출력. 개발·디버깅용."""
     rows = _conn.execute(
