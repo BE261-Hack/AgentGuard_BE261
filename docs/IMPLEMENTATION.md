@@ -40,7 +40,7 @@ agentguard/
     ├── __init__.py
     ├── types.py               # ★ 공통 타입 식별자 (문자열 상수)
     ├── events.py              # ★ 공통 이벤트 버스
-    ├── module_a/              # Module A (3-파일 분리)
+    ├── proxy/              # Module A (3-파일 분리)
     │   ├── __init__.py
     │   ├── addon.py           # mitmproxy 진입점 (~30줄)
     │   ├── pipeline.py        # 요청/응답 흐름 조율 (~120줄)
